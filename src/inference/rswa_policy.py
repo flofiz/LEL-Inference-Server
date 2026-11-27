@@ -7,6 +7,8 @@ from pathlib import Path
 
 TARGET = "Qwen3_5ForConditionalGeneration"
 DRAFT = "Qwen3_5MTP"
+PBD_TARGET = "PBDQwen35ForConditionalGeneration"
+PBD_DRAFT = "PBDQwen35MTP"
 BACKEND = "TRITON_ATTN"
 MTP_SETTINGS = (0, 1, 2, 3)
 REQUIRED_METADATA = {
@@ -21,6 +23,15 @@ REQUIRED_METADATA = {
 class Policy:
     window: int
     metadata: dict
+    box_position: str | None = None
+
+    @property
+    def is_pbd(self):
+        return self.box_position is not None
+
+
+def architectures(is_pbd):
+    return (PBD_TARGET, PBD_DRAFT) if is_pbd else (TARGET, DRAFT)
 
 
 def _json_object(path):
@@ -40,9 +51,11 @@ def discover(model):
     directory = Path(model).resolve()
     config_path = directory / "config.json"
     manifest_path = directory / "rswa_training.json"
+    pbd_path = directory / "pbd_config.json"
     has_manifest = manifest_path.exists() or manifest_path.is_symlink()
+    has_pbd = pbd_path.exists() or pbd_path.is_symlink()
     if not config_path.is_file():
-        if has_manifest:
+        if has_manifest or has_pbd:
             raise ValueError("RSWA checkpoint config.json missing")
         return None
     config = _json_object(config_path)
@@ -51,7 +64,8 @@ def discover(model):
         raise ValueError("Checkpoint text_config must be an object")
     if "rswa_window" in config or "rswa_window" in text:
         raise ValueError("Checkpoint must not set an unnamespaced rswa_window")
-    if not has_manifest and "rswa_training" not in config and "rswa_training" not in text:
+    if (not has_manifest and not has_pbd and "rswa_training" not in config
+            and "rswa_training" not in text and config.get("architectures") != [PBD_TARGET]):
         return None
     if not manifest_path.is_file() or "rswa_training" not in config or "rswa_training" not in text:
         raise ValueError("Incomplete RSWA export: require manifest and root/text metadata")
@@ -70,13 +84,25 @@ def discover(model):
         raise ValueError("Unknown RSWA manifest fields")
     if any(not _same_metadata(c["rswa_training"], metadata) for c in (config, text)):
         raise ValueError("RSWA manifest differs from config root/text metadata")
-    if config.get("model_type") != "qwen3_5" or config.get("architectures") != [TARGET]:
+    targets = ([TARGET], [PBD_TARGET]) if has_pbd else ([TARGET],)
+    if config.get("model_type") != "qwen3_5" or config.get("architectures") not in targets:
         raise ValueError("RSWA requires native dense multimodal Qwen3.5")
     if type(text.get("mtp_num_hidden_layers")) is not int or text["mtp_num_hidden_layers"] != 1:
         raise ValueError("RSWA requires exactly one native MTP layer")
     if any(c.get("quantization_config") is not None for c in (config, text)):
         raise ValueError("This RSWA integration supports BF16 weights only")
-    return Policy(window, metadata)
+    if not has_pbd:
+        return Policy(window, metadata)
+    pbd = _json_object(pbd_path)
+    if (pbd.get("pbd_enabled") is not True or pbd.get("head_type") != "parallel_pbd"
+            or type(pbd.get("pbd_num_slots")) is not int or pbd["pbd_num_slots"] != 5
+            or pbd.get("pbd_box_position") != "post"):
+        raise ValueError("PBD requires an enabled parallel_pbd export with five slots and box position post")
+    if "rswa_window" in pbd and (type(pbd["rswa_window"]) is not int or pbd["rswa_window"] != window):
+        raise ValueError("PBD and RSWA manifest windows differ")
+    if not (directory / "box_head_state.pt").is_file():
+        raise ValueError("PBD checkpoint is missing box_head_state.pt")
+    return Policy(window, metadata, box_position="post")
 
 
 def hf_override(policy, config):
@@ -124,14 +150,18 @@ def engine_options(policy, kwargs, *, mtp_tokens=1):
     for key, value in options.items():
         if key in kwargs and kwargs[key] != value:
             raise ValueError(f"RSWA requires {key}={value!r}, got {kwargs[key]!r}")
-    return {**kwargs, **options, "hf_overrides": partial(hf_override, policy)}
+    result = {**kwargs, **options}
+    if not policy.is_pbd:
+        result["hf_overrides"] = partial(hf_override, policy)
+    return result
 
 
-def assert_config(config, window):
+def assert_config(config, window, *, is_pbd=False):
     model = config.model_config
     spec = config.speculative_config
+    target_arch, draft_arch = architectures(is_pbd)
     if (type(window) is not int or window < 1
-            or model.architectures != [TARGET] or model.rswa_window != window):
+            or model.architectures != [target_arch] or model.rswa_window != window):
         raise RuntimeError("RSWA target architecture/window mismatch")
     models = [model]
     backends = [config.attention_config.backend]
@@ -141,12 +171,19 @@ def assert_config(config, window):
                 or spec.uses_dynamic_speculative_decoding() or spec.enable_adaptive_verification):
             raise RuntimeError("RSWA requires fixed native sequential MTP with 1 to 3 tokens")
         draft = spec.draft_model_config
-        if draft.architectures != [DRAFT] or draft.rswa_window != window:
+        if draft.architectures != [draft_arch] or draft.rswa_window != window:
             raise RuntimeError("RSWA draft architecture/window mismatch")
         if model.hf_text_config.mtp_num_hidden_layers != 1:
             raise RuntimeError("RSWA requires exactly one native MTP layer")
         models.append(draft)
         backends.append(spec.attention_backend)
+    if is_pbd and any(
+        getattr(m.hf_config, "pbd_enabled", False) is not True
+        or getattr(m.hf_config, "pbd_box_position", None) != "post"
+        or getattr(m.hf_config, "pbd_force_close_tag", False) is not True
+        for m in models
+    ):
+        raise RuntimeError("Expected native PBD post activation and BPE-safe forced closing")
     if any(getattr(b, "name", b) != BACKEND for b in backends):
         raise RuntimeError("RSWA requires Triton attention")
     if any(str(m.dtype) != "torch.bfloat16" or m.quantization is not None for m in models):

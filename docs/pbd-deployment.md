@@ -1,0 +1,115 @@
+# Déploiement de la branche `pbd` — premier essai A40
+
+Cette branche teste le checkpoint local
+`/home/fizainef/Weights/Qwen3.5-4B-25112026-sft-html-rswa-pbd-w512` en **PBD post**,
+RSWA, BF16 et **MTP1**. Les endpoints et le client de démo restent les mêmes.
+`feat/rswa` garde son moteur et sa configuration AR.
+
+## 1. Installer le fork, serveur arrêté
+
+Depuis la racine du serveur, pour le premier passage :
+
+```bash
+git fetch origin
+git switch --track origin/pbd
+sudo systemctl stop lel
+uv sync
+bash scripts/install_vllm_pbd.sh
+```
+
+Si la branche locale `pbd` existe déjà, utiliser `git switch pbd` puis
+`git pull --ff-only` au lieu de `git switch --track`. Sur un venv déjà
+synchronisé, `uv sync` n'est nécessaire que pour installer/réparer les
+dépendances. `bash scripts/install_vllm_pbd.sh` est prévu pour Linux x86-64
+avec PyTorch `2.14.0+cu130`.
+
+L'installateur épingle le fork [`flofiz/vllm`](https://github.com/flofiz/vllm/tree/ffe16470d144997cf25e6734c37e253990d8692a)
+sur `ffe16470d144997cf25e6734c37e253990d8692a`, avec checkout par défaut dans
+`../vllm-pbd` (`VLLM_PBD_DIR` permet de choisir un autre chemin absolu).
+Il réutilise les extensions CUDA de la roue Linux x86-64 officielle
+`0.34.0`, téléchargée et vérifiée par SHA256. Il installe le fork en editable
+avec la version locale `0.34.0+lel.pbd`, sans compilation CUDA. Un checkout
+existant à une autre révision n'est ni changé ni écrasé.
+
+**Ne pas exécuter `uv sync` après l'installation du fork**, ni utiliser
+`uv run` sans `--no-sync` : la résolution du dépôt pointe toujours vers la
+roue PyPI. Si elle a repris la place du fork, relancer l'installateur. Ne pas
+appliquer le patch AR `rswa_patch.py --apply` dans cet environnement PBD :
+le fork implémente déjà la promotion RSWA et le masque Triton anti-NaN.
+La variante AR `pruned` n'est pas utilisée dans ce fork.
+
+## 2. Vérifier puis démarrer
+
+Vérifier `systemctl cat lel` et `server.local.toml` : d'anciens
+`HTR_MODEL_PATH`, `HTR_CONFIG_PATH` ou `HTR_MTP_TOKENS` peuvent écraser les
+nouveaux défauts. Le premier lancement doit viser le bon checkpoint et
+**K=1**. Ne pas ajouter `rswa_window` à la racine de `config.json`.
+
+```bash
+PYTHONPATH=src .venv/bin/python -m inference.pbd_runtime
+uv run --no-sync --with pytest pytest tests/test_rswa_kernel.py -v
+
+HTR_MTP_TOKENS=1 \
+HTR_RSWA_TEST_MODEL=/home/fizainef/Weights/Qwen3.5-4B-25112026-sft-html-rswa-pbd-w512 \
+uv run --no-sync --with pytest pytest tests/test_rswa_checkpoint.py -v -s \
+  --image-path ../FRAD021_B_012126_00013.jpg
+
+sudo systemctl start lel
+journalctl -u lel -n 100 --no-pager
+```
+
+Attendus : le test checkpoint produit du HTML avec des `coord` et sans
+`<|box_start|>`, et `RSWA ready` annonce `pbd: True`, `mtp_tokens: 1` et la
+fenêtre du manifeste. En démarrage de test au premier plan, utiliser
+`.venv/bin/python src/main.py` sans `uv run`.
+
+```bash
+curl -fsS http://127.0.0.1:8000/model_info
+curl --fail-with-body -sS -F 'image=@../FRAD021_10M106_05_0004.jpg' \
+  http://127.0.0.1:8000/transcribe/html -o transcription-pbd.json
+curl -N --fail-with-body -sS -F 'image=@../FRAD021_10M106_05_0004.jpg' \
+  http://127.0.0.1:8000/transcribe/html/stream
+uv run --no-sync --with pytest pytest tests/test_transcribe.py -v \
+  --base-url http://127.0.0.1:8000 --image-path ../FRAD021_B_012126_00013.jpg
+```
+
+Contrôler `coord="x1,y1,x2,y2,a"` en HTML, le placement des segments dans
+`/demo`, la fin naturelle de chaque fragment et l'absence de marqueur brut.
+Le TSV accepte `œ` et n'utilise pas la regex Latin-1 en PBD. Les prompts
+`[FORMAT:html_box]` et `[FORMAT:tsv_box]` reprennent le contrat du guide
+fourni ; le JSON d'entraînement cité n'était pas présent dans ce checkout.
+Les prompts sont modifiables dans `src/templates/tasks/HTML.py` et `HTR.py`.
+
+## 3. Essai optionnel MTP3 après K=1
+
+Le fork épinglé garde la longueur du préfixe au premier forward du draft
+mais pas lors de la reconstruction aux étapes suivantes. Ce portage est
+séparé du premier essai. Serveur arrêté :
+
+```bash
+PYTHONPATH=src .venv/bin/python -m inference.pbd_runtime --apply-mtp
+PYTHONPATH=src .venv/bin/python -m inference.pbd_runtime --check-mtp
+HTR_MTP_TOKENS=3 \
+HTR_RSWA_TEST_MODEL=/home/fizainef/Weights/Qwen3.5-4B-25112026-sft-html-rswa-pbd-w512 \
+uv run --no-sync --with pytest pytest tests/test_rswa_checkpoint.py -v -s \
+  --image-path ../FRAD021_10M106_05_0004.jpg
+```
+
+`--apply-mtp` ne touche qu'aux deux sources Python de la copie editable
+locale, avec validation SHA256 avant/après. Il ne pousse rien dans le fork.
+Tester sur l'A40 avant de passer `mtp_tokens = 3` dans `server.local.toml`
+ou `HTR_MTP_TOKENS=3` dans l'environnement systemd. `1` permet de revenir
+au premier chemin sans enlever ce patch.
+
+Le serveur vérifie les architectures PBD target/draft et le mode `post` avec
+fermetures forcées. Les plages bidirectionnelles des slots ne sont autorisées
+que pour PBD ; le garde vérifie encore que la fenêtre et le préfixe RSWA sont
+présents. Une incompatibilité ne bascule pas en attention complète.
+
+## 4. Revenir à la branche AR
+
+Arrêter le service, basculer vers `feat/rswa`, réinstaller vLLM stock dans
+le venv avec `uv sync --reinstall-package vllm`, puis réappliquer le patch
+AR choisi avec `src/inference/rswa_patch.py`. Retirer ou corriger toute
+surcharge de chemin/MTP propre à PBD avant le redémarrage. Un `git switch`
+seul ne remet pas le venv dans son ancien état.

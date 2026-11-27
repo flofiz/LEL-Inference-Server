@@ -6,6 +6,11 @@ Serveur d'inférence HTR (Handwritten Text Recognition) basé sur **Ray Serve**,
 **Documentation complète : [guide de maintenance RSWA, HTML et démo](docs/guide-maintenance-rswa.md)** —
 comparaison avec le serveur d'origine, modifications dans vLLM, paramètres, API, tests et procédure de retour arrière.
 
+**Branche `pbd` :** suivre le [déploiement du fork vLLM PBD post](docs/pbd-deployment.md).
+Le checkpoint `Qwen3.5-4B-25112026-sft-html-rswa-pbd-w512` démarre en MTP1.
+Les commandes d'installation et de patch de la roue stock plus bas concernent
+le chemin RSWA autorégressif historique, pas PBD.
+
 ---
 
 ## Architecture
@@ -396,7 +401,7 @@ si l'objectif est la vitesse de transcription complète.
 
 ## Modèle
 
-- **Checkpoint par défaut** : `/home/fizainef/Weights/Qwen3.5-4B-c400-wsp-hybrid-60-50`
+- **Checkpoint PBD par défaut** : `/home/fizainef/Weights/Qwen3.5-4B-25112026-sft-html-rswa-pbd-w512`
 - **Sorties disponibles** : TSV converti en polygones ou HTML par fragment.
 
 ### Ancien checkpoint Qwen2.5 (historique)

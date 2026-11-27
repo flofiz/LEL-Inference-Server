@@ -1,6 +1,7 @@
 import json
 import math
 import os
+from pathlib import Path
 from typing import AsyncGenerator
 
 from time import sleep
@@ -18,7 +19,8 @@ from processing.stream_metrics import ScoredLines, score_range, token_text_spans
 from processing.html_output import (
     HTML_CONTEXT_LENGTH, HTML_MAX_TOKENS, stream_html_fragments, unwrap_html_fragment,
 )
-from templates.tasks.HTML import HTML_PROMPT
+from templates.tasks.HTML import HTML_PBD_PROMPT, HTML_PROMPT
+from templates.tasks.HTR import QWEN35_PBD_USER
 if QWEN_VERSION=="qwen25":
     from templates.system.HTR import SYSTEM
     from templates.tasks.HTR import PROMPT
@@ -93,13 +95,23 @@ class HTREngine:
         self.enable_thinking = enable_thinking
         self.logger = logging.getLogger("ray.serve")
         self.rswa_policy = discover(kwargs["model"])
+        self.is_pbd = self.rswa_policy is not None and self.rswa_policy.is_pbd
+        self.html_prompt = HTML_PBD_PROMPT if self.is_pbd else HTML_PROMPT
+        self.tsv_prompt = QWEN35_PBD_USER if self.is_pbd else PROMPT
         self.mtp_tokens = mtp_tokens
         if self.rswa_policy is not None:
-            from inference.rswa_patch import verify_or_apply
-
             kwargs = engine_options(self.rswa_policy, kwargs, mtp_tokens=mtp_tokens)
-            verify_or_apply(mtp3=mtp_tokens > 1)
             os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+            if self.is_pbd:
+                from inference.pbd_runtime import verify_pbd_runtime
+
+                if mtp_tokens and not (Path(kwargs["model"]) / "mtp_weights.safetensors").is_file():
+                    raise ValueError("PBD with MTP requires mtp_weights.safetensors")
+                verify_pbd_runtime(multi_step=mtp_tokens > 1)
+            else:
+                from inference.rswa_patch import verify_or_apply
+
+                verify_or_apply(mtp3=mtp_tokens > 1)
         elif require_rswa:
             raise ValueError("HTR_REQUIRE_RSWA is set but the checkpoint has no RSWA manifest")
         elif standard_mtp:
@@ -129,7 +141,7 @@ class HTREngine:
             )
         else:
             config = args.create_engine_config()
-            assert_config(config, self.rswa_policy.window)
+            assert_config(config, self.rswa_policy.window, is_pbd=self.is_pbd)
             self.engine = AsyncLLMEngine.from_vllm_config(
                 config,
                 stat_loggers=stat_loggers,
@@ -149,9 +161,10 @@ class HTREngine:
             return
         window = self.rswa_policy.window
         try:
-            ranks = await self.engine.collective_rpc("rswa_inspect", timeout=60, args=(window,))
+            ranks = await self.engine.collective_rpc("rswa_inspect", timeout=60, args=(window, self.is_pbd))
             if (len(ranks) != 1 or ranks[0]["rank"] != 0 or ranks[0]["window"] != window
                     or ranks[0]["mtp_tokens"] != self.mtp_tokens
+                    or ranks[0]["pbd"] is not self.is_pbd
                     or not ranks[0]["runtime_enforced"]):
                 raise RuntimeError(f"Missing or incompatible RSWA worker attestation: {ranks!r}")
         except Exception:
@@ -278,7 +291,7 @@ class HTREngine:
         contents, metadata = await self._read_image(request)
         tokenizer = self.engine.get_tokenizer()
         crops = await asyncio.to_thread(lambda: list(get_inputs(
-            contents, tokenizer, HTML_PROMPT, SYSTEM,
+            contents, tokenizer, self.html_prompt, SYSTEM,
             qwen_version="qwen35", enable_thinking=self.enable_thinking,
         )))
         sampling = SamplingParams(
@@ -339,7 +352,7 @@ class HTREngine:
         requests_ids = []
         if stream:
             background_tasks = BackgroundTasks()
-        guided_decoding_params = StructuredOutputsParams(regex=latin1_regex)
+        guided_decoding_params = None if self.is_pbd else StructuredOutputsParams(regex=latin1_regex)
         sampling_params = SamplingParams(
             structured_outputs=guided_decoding_params,
             output_kind=RequestOutputKind.DELTA,
@@ -349,7 +362,7 @@ class HTREngine:
         input_list = await loop.run_in_executor(
             None,
             lambda: get_inputs(
-                image, self.engine.get_tokenizer(), PROMPT, SYSTEM,
+                image, self.engine.get_tokenizer(), self.tsv_prompt, SYSTEM,
                 qwen_version=QWEN_VERSION, enable_thinking=self.enable_thinking,
             ),
         )

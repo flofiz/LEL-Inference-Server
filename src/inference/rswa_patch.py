@@ -231,7 +231,12 @@ def verify_or_apply(*, apply=False, variant=None, mtp3=False):
         if patched != source:
             changes.append((target, patched))
 
-    # Preflight every file before replacing any of them.
+    replace_sources(changes)
+    return current_variant
+
+
+def replace_sources(changes):
+    """Replace files after all candidates have passed their source checks."""
     for target, patched in changes:
         with NamedTemporaryFile(dir=target.parent, delete=False) as stream:
             temporary = Path(stream.name)
@@ -241,7 +246,6 @@ def verify_or_apply(*, apply=False, variant=None, mtp3=False):
             temporary.replace(target)
         finally:
             temporary.unlink(missing_ok=True)
-    return current_variant
 
 
 def main():

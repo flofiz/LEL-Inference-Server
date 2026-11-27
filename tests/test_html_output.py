@@ -33,13 +33,16 @@ def test_unwrap_html_only_removes_outer_fences(html_output, text, fragment):
     assert html_output.unwrap_html_fragment(text) == fragment
 
 
-def test_html_transcription_preserves_crop_order_and_budget(html_output, monkeypatch):
+@pytest.mark.parametrize("pbd", [False, True])
+def test_html_transcription_preserves_crop_order_and_budget(html_output, monkeypatch, pbd):
     from inference.engine import HTREngine
-    from templates.tasks.HTML import HTML_PROMPT
+    from templates.tasks.HTML import HTML_PBD_PROMPT, HTML_PROMPT
+
+    expected_prompt = HTML_PBD_PROMPT if pbd else HTML_PROMPT
 
     def get_inputs(contents, tokenizer, prompt, system, **options):
         assert contents == b"image"
-        assert prompt == HTML_PROMPT
+        assert prompt == expected_prompt
         assert options == {"qwen_version": "qwen35", "enable_thinking": False}
         yield {"side": "left"}, (1000 / 600, 1000 / 900), 0
         yield {"side": "right"}, (1000 / 620, 1000 / 900), 550
@@ -70,6 +73,7 @@ def test_html_transcription_preserves_crop_order_and_budget(html_output, monkeyp
 
     htr = HTREngine.__new__(HTREngine)
     htr.enable_thinking = False
+    htr.html_prompt = expected_prompt
     htr._read_image = read_image
     config = SimpleNamespace(max_model_len=html_output.HTML_CONTEXT_LENGTH)
     htr.engine = SimpleNamespace(

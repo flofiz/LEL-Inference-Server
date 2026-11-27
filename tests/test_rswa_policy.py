@@ -121,3 +121,27 @@ def test_rswa_benchmark_can_disable_or_vary_mtp(rswa_policy, export, k):
     assert options["attention_config"]["backend"] == "TRITON_ATTN"
     with pytest.raises(ValueError, match="K=0, 1, 2 or 3"):
         rswa_policy.engine_options(policy, {}, mtp_tokens=4)
+
+
+@pytest.mark.parametrize("invalid", [None, "pre", "slots", "window", "head", "missing-payload"])
+def test_pbd_export_is_post_only_and_leaves_native_autoload(rswa_policy, export, invalid):
+    directory, _, _ = export
+    write_export(*export)
+    metadata = {
+        "pbd_enabled": True, "head_type": "parallel_pbd", "pbd_num_slots": 5,
+        "pbd_box_position": "post", "rswa_window": 512,
+    }
+    overrides = {
+        "pre": {"pbd_box_position": "pre"}, "slots": {"pbd_num_slots": 4},
+        "window": {"rswa_window": 256}, "head": {"head_type": "other"},
+    }
+    (directory / "pbd_config.json").write_text(json.dumps(metadata | overrides.get(invalid, {})))
+    if invalid != "missing-payload":
+        (directory / "box_head_state.pt").touch()
+    if invalid:
+        with pytest.raises(ValueError, match="PBD"):
+            rswa_policy.discover(directory)
+        return
+    policy = rswa_policy.discover(directory)
+    assert policy.is_pbd and policy.box_position == "post" and policy.window == 512
+    assert "hf_overrides" not in rswa_policy.engine_options(policy, {})

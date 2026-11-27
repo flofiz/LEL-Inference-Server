@@ -14,7 +14,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import RSWAManager
 from vllm.v1.kv_cache_interface import MambaSpec, RSWASpec
 
-from inference.rswa_policy import DRAFT, TARGET, assert_config
+from inference.rswa_policy import PBD_TARGET, architectures, assert_config
 
 # EngineCore and GPU workers configure the vllm logger, not the root logger.
 logger = init_logger("vllm.rswa")
@@ -39,8 +39,11 @@ def _observe_first_eviction(manager):
 class RSWAScheduler(Scheduler):
     def __init__(self, vllm_config, *args, **kwargs):
         window = vllm_config.model_config.rswa_window
-        assert_config(vllm_config, window)
+        is_pbd = vllm_config.model_config.architectures == [PBD_TARGET]
+        assert_config(vllm_config, window, is_pbd=is_pbd)
         super().__init__(vllm_config, *args, **kwargs)
+        if is_pbd and not (self.pbd_enabled and self.pbd_box_position == "post" and self.pbd_force_close_tag):
+            raise RuntimeError("Scheduler did not enable native PBD post")
         managers = self.kv_cache_manager.coordinator.single_type_managers
         rswa = [m for m in managers if isinstance(m, RSWAManager)]
         gdn = [m for m in managers if isinstance(m.kv_cache_spec, MambaSpec)]
@@ -52,7 +55,7 @@ class RSWAScheduler(Scheduler):
                     window, len(rswa), len(gdn))
 
 
-def _guard_forward(forward, window, role=None):
+def _guard_forward(forward, window, role=None, *, is_pbd=False):
     @wraps(forward)
     def guarded(layer, query, key, value, kv_cache, attn_metadata, *args, **kwargs):
         nonlocal role
@@ -60,7 +63,7 @@ def _guard_forward(forward, window, role=None):
                 or attn_metadata.rswa_prefix_lens is None
                 or attn_metadata.rswa_prefix_lens.shape != attn_metadata.seq_lens.shape
                 or attn_metadata.causal is not True
-                or attn_metadata.mm_prefix_range_tensor is not None):
+                or (not is_pbd and attn_metadata.mm_prefix_range_tensor is not None)):
             raise RuntimeError("Missing or incompatible RSWA metadata during Triton forward")
         output = forward(layer, query, key, value, kv_cache, attn_metadata, *args, **kwargs)
         if role is not None:
@@ -72,14 +75,15 @@ def _guard_forward(forward, window, role=None):
 
 
 class RSWAWorkerExtension:
-    def rswa_inspect(self, window):
+    def rswa_inspect(self, window, is_pbd=False):
         config = self.vllm_config
-        assert_config(config, window)
+        assert_config(config, window, is_pbd=is_pbd)
+        target_arch, draft_arch = architectures(is_pbd)
         spec = config.speculative_config
         mtp_tokens = spec.num_speculative_tokens if spec is not None else 0
         target, draft = self.get_model(), self.get_draft_model()
-        if type(target).__name__ != TARGET or (
-            type(draft).__name__ != DRAFT if mtp_tokens else draft is not None
+        if type(target).__name__ != target_arch or (
+            type(draft).__name__ != draft_arch if mtp_tokens else draft is not None
         ):
             raise RuntimeError("RSWA worker loaded an unexpected target or draft model")
 
@@ -114,10 +118,11 @@ class RSWAWorkerExtension:
         for role, layers in checked.items():
             for index, layer in enumerate(layers):
                 layer.impl.forward = _guard_forward(
-                    layer.impl.forward, window, role if index == 0 else None
+                    layer.impl.forward, window, role if index == 0 else None, is_pbd=is_pbd,
                 )
         return {"rank": self.rank, "window": window, "target": len(checked["target"]),
                 "draft": len(checked.get("draft", ())), "gdn": len(gdn), "runtime_enforced": True,
                 "mtp_tokens": mtp_tokens,
+                "pbd": is_pbd,
                 "block_size": max(layer.get_kv_cache_spec(config).block_size
                                   for layer in checked["target"])}

@@ -69,7 +69,12 @@ def cuda_torch():
 
 def test_runtime_imports_and_bf16(cuda_torch, monkeypatch):
     torch = cuda_torch
-    assert version("vllm") == "0.34.0"
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "src"))
+    from inference.pbd_runtime import FORK_VERSION, verify_pbd_runtime
+
+    assert version("vllm") in ("0.34.0", FORK_VERSION)
+    if version("vllm") == FORK_VERSION:
+        verify_pbd_runtime()
     assert torch.__version__ == "2.14.0+cu130"
     assert version("torchvision") == "0.29.0+cu130"
 
@@ -78,7 +83,6 @@ def test_runtime_imports_and_bf16(cuda_torch, monkeypatch):
     from vllm.engine.arg_utils import AsyncEngineArgs  # noqa: F401
     from vllm.engine.async_llm_engine import AsyncLLMEngine  # noqa: F401
 
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "src"))
     from inference.rswa_runtime import RSWAScheduler, RSWAWorkerExtension  # noqa: F401
     from main import VLLMPredictDeployment  # noqa: F401 — import without starting Ray
 

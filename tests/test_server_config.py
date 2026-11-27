@@ -15,8 +15,8 @@ def test_server_toml_defaults_and_local_overrides(config, tmp_path):
     root, load = config
     (tmp_path / "server.toml").write_bytes((root / "server.toml").read_bytes())
     defaults = load(tmp_path, {})
-    assert defaults["model"].endswith("/Qwen3.5-4B-c400-wsp-hybrid-60-50")
-    assert defaults["mtp_tokens"] == 3 and defaults["require_rswa"] is True
+    assert defaults["model"].endswith("/Qwen3.5-4B-25112026-sft-html-rswa-pbd-w512")
+    assert defaults["mtp_tokens"] == 1 and defaults["require_rswa"] is True
     assert defaults["max_model_len"] == 24576
 
     (tmp_path / "server.local.toml").write_text('[engine]\nmodel = "/new/model"\nmtp_tokens = 1\n')

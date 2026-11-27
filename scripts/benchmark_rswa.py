@@ -3,7 +3,7 @@
 import argparse
 import asyncio
 from contextlib import AsyncExitStack
-from importlib.metadata import distribution, version
+from importlib.metadata import version
 from itertools import cycle, islice
 import json
 import logging
@@ -168,7 +168,7 @@ async def measure_case(engine, cache, name, inputs, params, force, concurrency, 
 
 async def run(args):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-    from inference.engine import HTREngine, HTML_PROMPT, PROMPT, SYSTEM, latin1_regex
+    from inference.engine import HTREngine, SYSTEM, latin1_regex
     from inference.rswa_patch import EDITS, MTP_EDITS, digest
 
     def save(report):
@@ -191,6 +191,7 @@ async def run(args):
     stack = AsyncExitStack()
     try:
         import torch
+        import vllm
         from processing.preprocessing import get_inputs
         from vllm.sampling_params import RequestOutputKind, SamplingParams, StructuredOutputsParams
 
@@ -205,7 +206,7 @@ async def run(args):
 
         def load_image(path):
             return [inputs for inputs, _, _ in get_inputs(
-                path.read_bytes(), tokenizer, HTML_PROMPT if args.format == "html" else PROMPT,
+                path.read_bytes(), tokenizer, htr.html_prompt if args.format == "html" else htr.tsv_prompt,
                 SYSTEM, qwen_version="qwen35",
                 enable_thinking=False,
             )]
@@ -213,7 +214,9 @@ async def run(args):
         def sampling(tokens, force=False):
             options = {}
             if args.format == "tsv":
-                options = {"logprobs": 1, "structured_outputs": StructuredOutputsParams(regex=latin1_regex)}
+                options = {"logprobs": 1}
+                if not htr.is_pbd:
+                    options["structured_outputs"] = StructuredOutputsParams(regex=latin1_regex)
             return SamplingParams(
                 temperature=0.0,
                 max_tokens=tokens,
@@ -225,7 +228,7 @@ async def run(args):
 
         normal = [crop for path in args.normal_image for crop in load_image(path)] if args.suite != "long" else []
         long = load_image(args.long_image) if args.suite != "normal" else []
-        installed = distribution("vllm")
+        vllm_root = Path(vllm.__file__).resolve().parents[1]
         sources = EDITS | (MTP_EDITS if args.mtp_tokens > 1 else {})
         report = {
             "label": args.label,
@@ -238,7 +241,7 @@ async def run(args):
             "hardware": torch.cuda.get_device_name(),
             "versions": {name: version(name) for name in ("vllm", "torch", "transformers")},
             "source_sha256": {
-                path: digest(Path(installed.locate_file(path)).read_bytes()) for path in sources
+                path: digest((vllm_root / path).read_bytes()) for path in sources
             },
             "engine": {
                 "max_model_len": engine.vllm_config.model_config.max_model_len,
