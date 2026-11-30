@@ -41,4 +41,4 @@ uv pip install --python "$python_bin" 'setuptools>=77.0.3,<81' 'setuptools-scm>=
 # match-runtime build dependency; the checked CUDA torch is already installed.
 VLLM_USE_PRECOMPILED=1 VLLM_VERSION_OVERRIDE=0.34.0+lel.pbd VLLM_PRECOMPILED_WHEEL_LOCATION="$wheel" \
     uv --no-config pip install --python "$python_bin" -e "$fork" --reinstall-package vllm --no-build-isolation --no-deps
-PYTHONPATH="$PWD/src" "$python_bin" -m inference.pbd_runtime
+PYTHONPATH="$PWD/src" "$python_bin" -m inference.pbd_runtime --apply-mtp

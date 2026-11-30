@@ -7,7 +7,7 @@ Serveur d'inférence HTR (Handwritten Text Recognition) basé sur **Ray Serve**,
 comparaison avec le serveur d'origine, modifications dans vLLM, paramètres, API, tests et procédure de retour arrière.
 
 **Branche `pbd` :** suivre le [déploiement du fork vLLM PBD post](docs/pbd-deployment.md).
-Le checkpoint `Qwen3.5-4B-25112026-sft-html-rswa-pbd-w512` démarre en MTP1.
+Le checkpoint `Qwen3.5-4B-25112026-sft-html-rswa-pbd-w512` est configuré en MTP3.
 Les commandes d'installation et de patch de la roue stock plus bas concernent
 le chemin RSWA autorégressif historique, pas PBD.
 

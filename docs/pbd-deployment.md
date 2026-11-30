@@ -2,7 +2,7 @@
 
 Cette branche teste le checkpoint local
 `/home/fizainef/Weights/Qwen3.5-4B-25112026-sft-html-rswa-pbd-w512` en **PBD post**,
-RSWA, BF16 et **MTP1**. Les endpoints et le client de démo restent les mêmes.
+RSWA, BF16 et **MTP3**. Les endpoints et le client de démo restent les mêmes.
 `feat/rswa` garde son moteur et sa configuration AR.
 
 ## 1. Installer le fork, serveur arrêté
@@ -30,6 +30,9 @@ Il réutilise les extensions CUDA de la roue Linux x86-64 officielle
 `0.34.0`, téléchargée et vérifiée par SHA256. Il installe le fork en editable
 avec la version locale `0.34.0+lel.pbd`, sans compilation CUDA. Un checkout
 existant à une autre révision n'est ni changé ni écrasé.
+L'installateur applique aussi le patch Python MTP3 décrit ci-dessous.
+Si le fork editable est déjà installé, il suffit d'appliquer le patch
+directement (section 3), sans réinstaller ni relancer `uv sync`.
 
 L'installation editable utilise `uv --no-config` pour ne pas hériter
 du `match-runtime = true` du projet : vLLM génère ses métadonnées de build
@@ -47,14 +50,14 @@ La variante AR `pruned` n'est pas utilisée dans ce fork.
 
 Vérifier `systemctl cat lel` et `server.local.toml` : d'anciens
 `HTR_MODEL_PATH`, `HTR_CONFIG_PATH` ou `HTR_MTP_TOKENS` peuvent écraser les
-nouveaux défauts. Le premier lancement doit viser le bon checkpoint et
-**K=1**. Ne pas ajouter `rswa_window` à la racine de `config.json`.
+nouveaux défauts. Le lancement doit viser le bon checkpoint et **K=3**.
+Ne pas ajouter `rswa_window` à la racine de `config.json`.
 
 ```bash
-PYTHONPATH=src .venv/bin/python -m inference.pbd_runtime
+PYTHONPATH=src .venv/bin/python -m inference.pbd_runtime --check-mtp
 uv run --no-sync --with pytest pytest tests/test_rswa_kernel.py -v
 
-HTR_MTP_TOKENS=1 \
+HTR_MTP_TOKENS=3 \
 HTR_RSWA_TEST_MODEL=/home/fizainef/Weights/Qwen3.5-4B-25112026-sft-html-rswa-pbd-w512 \
 uv run --no-sync --with pytest pytest tests/test_rswa_checkpoint.py -v -s \
   --image-path ../FRAD021_B_012126_00013.jpg
@@ -64,7 +67,7 @@ journalctl -u lel -n 100 --no-pager
 ```
 
 Attendus : le test checkpoint produit du HTML avec des `coord` et sans
-`<|box_start|>`, et `RSWA ready` annonce `pbd: True`, `mtp_tokens: 1` et la
+`<|box_start|>`, et `RSWA ready` annonce `pbd: True`, `mtp_tokens: 3` et la
 fenêtre du manifeste. En démarrage de test au premier plan, utiliser
 `.venv/bin/python src/main.py` sans `uv run`.
 
@@ -85,11 +88,10 @@ Le TSV accepte `œ` et n'utilise pas la regex Latin-1 en PBD. Les prompts
 fourni ; le JSON d'entraînement cité n'était pas présent dans ce checkout.
 Les prompts sont modifiables dans `src/templates/tasks/HTML.py` et `HTR.py`.
 
-## 3. Essai optionnel MTP3 après K=1
+## 3. Passer à MTP3 avec un fork déjà installé
 
 Le fork épinglé garde la longueur du préfixe au premier forward du draft
-mais pas lors de la reconstruction aux étapes suivantes. Ce portage est
-séparé du premier essai. Serveur arrêté :
+mais pas lors de la reconstruction aux étapes suivantes. Serveur arrêté :
 
 ```bash
 PYTHONPATH=src .venv/bin/python -m inference.pbd_runtime --apply-mtp
@@ -102,16 +104,33 @@ uv run --no-sync --with pytest pytest tests/test_rswa_checkpoint.py -v -s \
 
 `--apply-mtp` ne touche qu'aux deux sources Python de la copie editable
 locale, avec validation SHA256 avant/après. Il ne pousse rien dans le fork.
-Tester sur l'A40 avant de passer `mtp_tokens = 3` dans `server.local.toml`
-ou `HTR_MTP_TOKENS=3` dans l'environnement systemd. `1` permet de revenir
-au premier chemin sans enlever ce patch.
+Après validation sur l'A40, retirer toute surcharge de `mtp_tokens` ou de
+`HTR_MTP_TOKENS` qui force encore `1`. En cas de problème, `1` permet de
+revenir à MTP1 sans enlever le patch.
 
 Le serveur vérifie les architectures PBD target/draft et le mode `post` avec
 fermetures forcées. Les plages bidirectionnelles des slots ne sont autorisées
 que pour PBD ; le garde vérifie encore que la fenêtre et le préfixe RSWA sont
 présents. Une incompatibilité ne bascule pas en attention complète.
 
-## 4. Revenir à la branche AR
+## 4. Régler le prétraitement des images
+
+Les routes HTML et TSV (streaming compris) utilisent les valeurs de
+`server.toml`. Pour les surcharger, ajouter les champs voulus dans
+`server.local.toml`, puis redémarrer le serveur :
+
+```toml
+[preprocessing]
+patch_size = 32
+max_patches = 2000
+```
+
+`patch_size` est le pas de redimensionnement en pixels, pas la taille native
+des patches du modèle. Garder `32` pour Qwen3.5 ; réduire `max_patches` pour
+diminuer la résolution maximale. Le budget s'applique à chaque image ou
+demi-page avant le traitement interne de vLLM.
+
+## 5. Revenir à la branche AR
 
 Arrêter le service, basculer vers `feat/rswa`, réinstaller vLLM stock dans
 le venv avec `uv sync --reinstall-package vllm`, puis réappliquer le patch

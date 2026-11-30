@@ -4,24 +4,33 @@ import os
 from pathlib import Path
 import tomllib
 
+from processing.image_config import image_settings
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _read_engine(path):
+def _read_config(path):
     with path.open("rb") as file:
-        engine = tomllib.load(file).get("engine")
-    if not isinstance(engine, dict):
-        raise ValueError(f"Missing [engine] table in {path}")
-    return engine
+        config = tomllib.load(file)
+    for section in ("engine", "preprocessing"):
+        if section in config and not isinstance(config[section], dict):
+            raise ValueError(f"[{section}] must be a TOML table in {path}")
+    return config
 
 
 def load_engine_args(root=ROOT, environ=None):
     env = os.environ if environ is None else environ
-    args = _read_engine(root / "server.toml")
+    defaults = _read_config(root / "server.toml")
+    if "engine" not in defaults:
+        raise ValueError("Missing [engine] table in server.toml")
+    args = defaults["engine"]
+    preprocessing = defaults.get("preprocessing", {})
     local = env.get("HTR_CONFIG_PATH")
     override = Path(local).expanduser() if local else root / "server.local.toml"
     if local or override.exists():
-        args.update(_read_engine(override))
+        local_config = _read_config(override)
+        args.update(local_config.get("engine", {}))
+        preprocessing.update(local_config.get("preprocessing", {}))
 
     if "HTR_MODEL_PATH" in env:
         args["model"] = env["HTR_MODEL_PATH"]
@@ -40,4 +49,5 @@ def load_engine_args(root=ROOT, environ=None):
     if type(args.get("mtp_tokens")) is not int or args["mtp_tokens"] not in (1, 3):
         raise ValueError("[engine] mtp_tokens must be 1 or 3")
     args.setdefault("standard_mtp", "Qwen3.5" in args["model"])
+    args.update(image_settings("qwen35", **preprocessing))
     return args

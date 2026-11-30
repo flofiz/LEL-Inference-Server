@@ -4,7 +4,7 @@ from math import sqrt
 from PIL import Image
 from io import BytesIO
 import base64
-from qwen_vl_utils import process_vision_info
+from processing.image_config import image_settings
 
 def crop_and_get_boxes(image, offset = 0):
     try:
@@ -50,28 +50,25 @@ def crop_and_get_boxes(image, offset = 0):
 
 # Reshape gère a la fois le reshape de l'image mais aussi les ratio 
 # pour passer de la sortie qwen a la taille d'origine
-def reshape_image(image, qwen_version="qwen25"):
+def reshape_image(image, qwen_version="qwen25", *, patch_size=None, max_patches=None):
     img_width, img_height = image.size
-
-    if qwen_version=="qwen25":
-        patch_size = 28
-        nb_patch_max = 1280
-    elif qwen_version=="qwen35":
-        nb_patch_max = 2000
-        patch_size = 32
-    else:
-        raise Exception("ModelNotSupported","Le model doit etre qwen25 ou qwen35")
-    max_pixels = nb_patch_max*patch_size**2
-    min_pixels = 960*patch_size**2
+    settings = image_settings(qwen_version, patch_size=patch_size, max_patches=max_patches)
+    patch_size, max_patches = settings["patch_size"], settings["max_patches"]
+    max_pixels = max_patches * patch_size**2
+    min_pixels = min(960, max_patches) * patch_size**2
     if img_width*img_height < min_pixels:
         ratio = min_pixels / (img_width* img_height)
     elif img_width*img_height > max_pixels:
         ratio = max_pixels / (img_width* img_height)
     else:
         ratio = 1.0
-    new_size = tuple(int(dim * sqrt(ratio)) for dim in image.size)
-    # set each dimension to be a multiple of 28
-    new_size = tuple(int(dim // patch_size) * patch_size for dim in new_size)
+    grid_w, grid_h = (max(1, int(dim * sqrt(ratio) / patch_size)) for dim in image.size)
+    if grid_w * grid_h > max_patches:
+        if grid_w >= grid_h:
+            grid_w = max_patches // grid_h
+        else:
+            grid_h = max_patches // grid_w
+    new_size = grid_w * patch_size, grid_h * patch_size
     image = image.resize(new_size, Image.LANCZOS)
     new_img_width, new_img_height = image.size
     if qwen_version=="qwen25":
@@ -93,23 +90,25 @@ def cut_image(image):
         offsets = [0]
     return images, offsets
 
-def prepare_image(image,qwen_version="qwen25"):
+def prepare_image(image, qwen_version="qwen25", *, patch_size=None, max_patches=None):
 
     image = image.convert('RGB')
     images,offsets = cut_image(image)
     for image, offset in zip(images,offsets):
         # image = Image.fromarray(image)
-        image, ratios = reshape_image(image,qwen_version)
+        image, ratios = reshape_image(image, qwen_version, patch_size=patch_size, max_patches=max_patches)
         buffered = BytesIO()
         image.save(buffered, format="JPEG")
         img_str = base64.b64encode(buffered.getvalue()).decode('utf-8')
         yield img_str, ratios, offset
 
 
-def get_inputs(image, tokenizer, PROMPT, SYSTEM, qwen_version="qwen25", *, enable_thinking=False):
+def get_inputs(image, tokenizer, PROMPT, SYSTEM, qwen_version="qwen25", *,
+               enable_thinking=False, patch_size=None, max_patches=None):
     # image = Image.open(BytesIO(base64.b64decode(image)))
     image = Image.open(BytesIO(image))
-    for image_str, ratios, offset in prepare_image(image,qwen_version):
+    settings = image_settings(qwen_version, patch_size=patch_size, max_patches=max_patches)
+    for image_str, ratios, offset in prepare_image(image, qwen_version, **settings):
         messages = [
             {
                 "role": "system",
@@ -122,15 +121,15 @@ def get_inputs(image, tokenizer, PROMPT, SYSTEM, qwen_version="qwen25", *, enabl
                 "content": [
                     {
                         "type": "image",
-                        "image": f"data:image/jpeg;base64,{image_str}"
+                        "image": f"data:image/jpeg;base64,{image_str}",
                     },
                     {"type": "text", "text": PROMPT},
                 ],
             }
         ]
-        # Utiliser le tokenizer pour appliquer le chat template
-        # Extraire les données multimodales avec l'utilitaire Qwen
-        image_inputs, video_inputs = process_vision_info(messages)
+        # The crop is already resized; do not realign it to a second patch grid.
+        with Image.open(BytesIO(base64.b64decode(image_str))) as crop:
+            image_inputs = [crop.convert("RGB")]
         # Appliquer le chat template
         template_options = {"enable_thinking": enable_thinking} if qwen_version == "qwen35" else {}
         text_prompt = tokenizer.apply_chat_template(

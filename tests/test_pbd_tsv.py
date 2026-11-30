@@ -13,6 +13,7 @@ def test_pbd_tsv_uses_box_prompt_without_regex(monkeypatch):
 
     def render_inputs(image, tokenizer, prompt, system, **options):
         assert prompt.startswith("[FORMAT:tsv_box]")
+        assert options["patch_size"] == 32 and options["max_patches"] == 800
         return [({}, (1, 1), 0)]
 
     def regex(**kwargs):
@@ -42,6 +43,7 @@ def test_pbd_tsv_uses_box_prompt_without_regex(monkeypatch):
     htr.logger = logging.getLogger("test")
     htr.is_pbd = True
     htr.enable_thinking = False
+    htr.image_settings = {"patch_size": 32, "max_patches": 800}
     htr.tsv_prompt = QWEN35_PBD_USER
     htr.engine = SimpleNamespace(
         generate=generate, get_tokenizer=lambda: SimpleNamespace(all_special_ids=[248049]),

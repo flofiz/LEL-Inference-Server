@@ -43,7 +43,10 @@ def test_html_transcription_preserves_crop_order_and_budget(html_output, monkeyp
     def get_inputs(contents, tokenizer, prompt, system, **options):
         assert contents == b"image"
         assert prompt == expected_prompt
-        assert options == {"qwen_version": "qwen35", "enable_thinking": False}
+        assert options == {
+            "qwen_version": "qwen35", "enable_thinking": False,
+            "patch_size": 32, "max_patches": 800,
+        }
         yield {"side": "left"}, (1000 / 600, 1000 / 900), 0
         yield {"side": "right"}, (1000 / 620, 1000 / 900), 550
 
@@ -73,6 +76,7 @@ def test_html_transcription_preserves_crop_order_and_budget(html_output, monkeyp
 
     htr = HTREngine.__new__(HTREngine)
     htr.enable_thinking = False
+    htr.image_settings = {"patch_size": 32, "max_patches": 800}
     htr.html_prompt = expected_prompt
     htr._read_image = read_image
     config = SimpleNamespace(max_model_len=html_output.HTML_CONTEXT_LENGTH)

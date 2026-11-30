@@ -1,0 +1,51 @@
+from io import BytesIO
+from pathlib import Path
+
+from PIL import Image
+import pytest
+
+
+@pytest.fixture
+def preprocessing(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "src"))
+    from processing import preprocessing
+
+    return preprocessing
+
+
+@pytest.mark.parametrize(("version", "step", "limit"), [
+    ("qwen25", 28, 1280),
+    ("qwen35", 32, 2000),
+])
+def test_default_resize_and_coordinate_ratios(preprocessing, version, step, limit):
+    original = Image.new("RGB", (1000, 3000))
+    image, ratios = preprocessing.reshape_image(original, version)
+    width, height = image.size
+    assert width % step == height % step == 0
+    assert 0 < width * height <= limit * step**2
+    assert ratios == ((width / 1000, height / 3000) if version == "qwen25" else (1, 1000 / 3000))
+
+
+def test_get_inputs_preserves_budget_per_crop(preprocessing):
+    class Tokenizer:
+        def apply_chat_template(self, messages, **options):
+            assert messages[1]["content"][0]["type"] == "image"
+            return "prompt"
+
+    image = BytesIO()
+    Image.new("RGB", (320, 160)).save(image, format="PNG")
+    results = list(preprocessing.get_inputs(
+        image.getvalue(), Tokenizer(), "prompt", "system", "qwen35",
+        patch_size=64, max_patches=4,
+    ))
+    assert [offset for _, _, offset in results] == [0, 155]
+    for inputs, _, _ in results:
+        width, height = inputs["multi_modal_data"]["image"][0].size
+        assert (width, height) == (128, 64)
+
+
+def test_resize_never_produces_empty_dimensions(preprocessing):
+    image, _ = preprocessing.reshape_image(
+        Image.new("RGB", (1, 1000)), "qwen35", max_patches=4,
+    )
+    assert image.size == (32, 128)

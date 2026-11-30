@@ -15,6 +15,7 @@ QWEN_VERSION = "qwen35"
 
 import time
 from processing.postprocessing import postprocess_line, postprocess_output, add_metadata
+from processing.image_config import image_settings
 from processing.stream_metrics import ScoredLines, score_range, token_text_spans
 from processing.html_output import (
     HTML_CONTEXT_LENGTH, HTML_MAX_TOKENS, stream_html_fragments, unwrap_html_fragment,
@@ -57,7 +58,7 @@ LINE = rf"{LATIN_CHARS}\t{COORD}\t{COORD}\t{COORD}\t{COORD}\t{ANGLE}\n"
 guided_regex = rf"```tsv\n{LINE}+```"
 class HTREngine:
     def __init__(self, name, *, require_rswa=False, standard_mtp=False, enable_thinking=False,
-                 stat_loggers=None, mtp_tokens=1, **kwargs):
+                 stat_loggers=None, mtp_tokens=1, patch_size=None, max_patches=None, **kwargs):
         """
         Construct a VLLM deployment.
 
@@ -93,6 +94,7 @@ class HTREngine:
         """
         self.name = name
         self.enable_thinking = enable_thinking
+        self.image_settings = image_settings(QWEN_VERSION, patch_size=patch_size, max_patches=max_patches)
         self.logger = logging.getLogger("ray.serve")
         self.rswa_policy = discover(kwargs["model"])
         self.is_pbd = self.rswa_policy is not None and self.rswa_policy.is_pbd
@@ -292,7 +294,7 @@ class HTREngine:
         tokenizer = self.engine.get_tokenizer()
         crops = await asyncio.to_thread(lambda: list(get_inputs(
             contents, tokenizer, self.html_prompt, SYSTEM,
-            qwen_version="qwen35", enable_thinking=self.enable_thinking,
+            qwen_version="qwen35", enable_thinking=self.enable_thinking, **self.image_settings,
         )))
         sampling = SamplingParams(
             temperature=0.0,
@@ -363,7 +365,7 @@ class HTREngine:
             None,
             lambda: get_inputs(
                 image, self.engine.get_tokenizer(), self.tsv_prompt, SYSTEM,
-                qwen_version=QWEN_VERSION, enable_thinking=self.enable_thinking,
+                qwen_version=QWEN_VERSION, enable_thinking=self.enable_thinking, **self.image_settings,
             ),
         )
         

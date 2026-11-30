@@ -8,5 +8,9 @@ gpu_memory_utilization = 0.95
 enable_chunked_prefill = true
 limit_mm_per_prompt = { image = 1 }
 require_rswa = true
-mtp_tokens = 1
+mtp_tokens = 3
 enable_thinking = false
+
+[preprocessing]
+patch_size = 32
+max_patches = 2000
