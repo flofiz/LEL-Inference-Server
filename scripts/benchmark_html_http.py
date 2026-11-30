@@ -5,6 +5,7 @@ import asyncio
 import json
 import math
 import mimetypes
+import re
 from io import BytesIO
 from itertools import cycle
 from pathlib import Path
@@ -15,6 +16,7 @@ import httpx
 LOCAL = "http://127.0.0.1:8000"
 PUBLIC = "https://lel.cotedor.fr"
 QWEN_PAGE_PIXELS = 2000 * 32 * 32
+PREPROCESS_TIMING = re.compile(r"(?:^|,)\s*htr_preprocess;dur=([0-9]+(?:\.[0-9]+)?)\s*(?:,|$)")
 
 
 def prepare_image(path, resize):
@@ -47,6 +49,8 @@ async def measure(client, image, filename, mime, max_ttft, max_duration):
     started = perf_counter()
     first = None
     body_sent = None
+    metadata_at = None
+    preprocess_seconds = None
     pages = None
     finished = {}
 
@@ -66,14 +70,20 @@ async def measure(client, image, filename, mime, max_ttft, max_duration):
                     response.raise_for_status()
                     if not response.headers.get("content-type", "").startswith("application/x-ndjson"):
                         raise RuntimeError("unexpected response (maintenance or proxy error)")
+                    timing = PREPROCESS_TIMING.search(response.headers.get("server-timing", ""))
+                    if timing is not None:
+                        preprocess_seconds = float(timing[1]) / 1000
                     async for line in response.aiter_lines():
                         if not line:
                             continue
                         event = json.loads(line)
                         kind = event["type"]
                         if kind == "metadata":
+                            metadata_at = perf_counter() - started
                             pages = {page["pageIndex"] for page in event["pages"]}
                         elif kind == "delta" and first is None and event.get("html"):
+                            if metadata_at is None:
+                                raise RuntimeError("first HTML event arrived before metadata")
                             first = perf_counter() - started
                             first_token_deadline.reschedule(None)
                         elif kind == "error":
@@ -87,6 +97,9 @@ async def measure(client, image, filename, mime, max_ttft, max_duration):
                                 "ttft_seconds": first, "duration_seconds": perf_counter() - started,
                                 "body_sent_seconds": body_sent,
                                 "post_upload_seconds": first - body_sent if body_sent is not None else None,
+                                "metadata_seconds": metadata_at,
+                                "preprocess_seconds": preprocess_seconds,
+                                "metadata_to_first_html_seconds": first - metadata_at,
                                 "fragments": len(pages), "truncated": sum(r == "length" for r in finished.values()),
                             }
     except TimeoutError as exc:
@@ -126,6 +139,13 @@ async def wave(run_request, size):
         "ttft_p95_seconds": percentile([row["ttft_seconds"] for row in rows], 0.95),
         "body_sent_p95_seconds": percentile([row["body_sent_seconds"] for row in rows if row.get("body_sent_seconds") is not None], 0.95),
         "post_upload_p95_seconds": percentile([row["post_upload_seconds"] for row in rows if row.get("post_upload_seconds") is not None], 0.95),
+        "metadata_p95_seconds": percentile([row["metadata_seconds"] for row in rows], 0.95),
+        "preprocess_p95_seconds": percentile(
+            [row["preprocess_seconds"] for row in rows if row["preprocess_seconds"] is not None], 0.95,
+        ),
+        "metadata_to_first_html_p95_seconds": percentile(
+            [row["metadata_to_first_html_seconds"] for row in rows], 0.95,
+        ),
         "duration_p95_seconds": percentile([row["duration_seconds"] for row in rows], 0.95),
     }
 
@@ -171,6 +191,17 @@ async def run(args):
             save()
             print(f"{result['completed']}/{size} complete; TTFT p95={result['ttft_p95_seconds']}s; "
                   f"errors={len(result['errors'])}", flush=True)
+            if result["completed"]:
+                def seconds(key):
+                    value = result[key]
+                    return f"{value:.2f}s" if value is not None else "n/a"
+
+                print(
+                    f"  p95: metadata={seconds('metadata_p95_seconds')}, "
+                    f"server preprocess={seconds('preprocess_p95_seconds')}, "
+                    f"metadata -> first HTML={seconds('metadata_to_first_html_p95_seconds')}",
+                    flush=True,
+                )
             if result["errors"] or result["completed"] != size or not result["healthy_after"]:
                 report["stopped"] = "wave failed or exceeded the latency budget"
                 break

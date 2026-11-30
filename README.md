@@ -341,6 +341,20 @@ après l'envoi ; ce dernier inclut encore le proxy et le prétraitement. Pour un
 lot varié, passer plusieurs fichiers à `--image` : ils sont utilisés en boucle
 à l'intérieur de chaque palier.
 
+Le rapport affiche aussi trois p95 mesurés par requête :
+
+- `metadata_p95_seconds` : temps jusqu'au premier événement, envoyé après le
+  prétraitement, avant la soumission des générations à vLLM.
+- `preprocess_p95_seconds` : préparation côté serveur après lecture du
+  multipart et des dimensions, attente d'un thread comprise. Si l'en-tête
+  `Server-Timing` manque, la valeur est absente (`null`).
+- `metadata_to_first_html_p95_seconds` : délai jusqu'au premier HTML après
+  cet événement. En local, comparer aux métriques Grafana `queue` et `prefill`
+  pour distinguer l'attente de la requête du calcul. Ce délai inclut aussi la
+  préparation interne vLLM et l'émission du premier morceau visible en PBD.
+
+Ces p95 sont calculés séparément ; ils ne s'additionnent pas.
+
 ### Matrice locale A40 : K=0/1/2/3, concurrence et budget par itération
 
 Cette mesure utilise le moteur **sans Ray HTTP, sans upload et sans proxy**.

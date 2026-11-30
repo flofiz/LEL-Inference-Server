@@ -291,11 +291,13 @@ class HTREngine:
             raise HTTPException(503, f"HTML transcription requires a context of at least {HTML_CONTEXT_LENGTH} tokens")
 
         contents, metadata = await self._read_image(request)
+        preprocess_start = time.perf_counter()
         tokenizer = self.engine.get_tokenizer()
         crops = await asyncio.to_thread(lambda: list(get_inputs(
             contents, tokenizer, self.html_prompt, SYSTEM,
             qwen_version="qwen35", enable_thinking=self.enable_thinking, **self.image_settings,
         )))
+        preprocess_ms = (time.perf_counter() - preprocess_start) * 1000
         sampling = SamplingParams(
             temperature=0.0,
             max_tokens=HTML_MAX_TOKENS,
@@ -310,7 +312,11 @@ class HTREngine:
             return StreamingResponse(
                 stream_html_fragments(metadata, pages, outputs),
                 media_type="application/x-ndjson",
-                headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache, no-transform"},
+                headers={
+                    "X-Accel-Buffering": "no",
+                    "Cache-Control": "no-cache, no-transform",
+                    "Server-Timing": f"htr_preprocess;dur={preprocess_ms:.3f}",
+                },
             )
 
         async def generate_fragment(iterator, page):

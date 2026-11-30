@@ -15,7 +15,8 @@ def benchmark(monkeypatch):
     return benchmark_html_http
 
 
-def test_http_benchmark_counts_crops_not_uploads(benchmark):
+@pytest.mark.parametrize("timing", [None, "upstream;dur=7, htr_preprocess;dur=125.500"])
+def test_http_benchmark_counts_crops_not_uploads(benchmark, timing):
     events = [
         {"type": "metadata", "pages": [{"pageIndex": 0}, {"pageIndex": 1}]},
         {"type": "delta", "pageIndex": 1, "html": "<p>Texte</p>"},
@@ -26,8 +27,10 @@ def test_http_benchmark_counts_crops_not_uploads(benchmark):
 
     def endpoint(request):
         assert request.url.path == "/transcribe/html/stream"
-        return httpx.Response(200, headers={"Content-Type": "application/x-ndjson"},
-                              text="\n".join(json.dumps(event) for event in events))
+        headers = {"Content-Type": "application/x-ndjson"}
+        if timing is not None:
+            headers["Server-Timing"] = timing
+        return httpx.Response(200, headers=headers, text="\n".join(json.dumps(event) for event in events))
 
     async def run():
         async with httpx.AsyncClient(base_url=benchmark.LOCAL, transport=httpx.MockTransport(endpoint)) as client:
@@ -37,6 +40,9 @@ def test_http_benchmark_counts_crops_not_uploads(benchmark):
     assert result["completed"] == 3
     assert result["completed_fragments"] == 6 and result["truncated_fragments"] == 3
     assert result["ttft_p95_seconds"] >= result["ttft_p50_seconds"]
+    assert 0 <= result["metadata_p95_seconds"] <= result["ttft_p95_seconds"]
+    assert 0 <= result["metadata_to_first_html_p95_seconds"] <= result["ttft_p95_seconds"]
+    assert result["preprocess_p95_seconds"] == (0.1255 if timing is not None else None)
 
 
 def test_http_benchmark_cancels_remaining_requests_on_first_failure(benchmark):

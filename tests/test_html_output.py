@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from itertools import cycle
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -50,10 +51,10 @@ def test_html_transcription_preserves_crop_order_and_budget(html_output, monkeyp
         yield {"side": "left"}, (1000 / 600, 1000 / 900), 0
         yield {"side": "right"}, (1000 / 620, 1000 / 900), 550
 
-    ids = iter(("left-id", "right-id"))
+    ids = cycle(("left-id", "right-id"))
     monkeypatch.setitem(sys.modules, "processing.preprocessing", SimpleNamespace(get_inputs=get_inputs))
     monkeypatch.setitem(sys.modules, "vllm.sampling_params", SimpleNamespace(
-        RequestOutputKind=SimpleNamespace(FINAL_ONLY="final"),
+        RequestOutputKind=SimpleNamespace(FINAL_ONLY="final", DELTA="delta"),
         SamplingParams=lambda **kwargs: kwargs,
     ))
     monkeypatch.setitem(sys.modules, "vllm.utils", SimpleNamespace(random_uuid=lambda: next(ids)))
@@ -98,6 +99,8 @@ def test_html_transcription_preserves_crop_order_and_budget(html_output, monkeyp
             {"html": '<p id="right">Écrit</p>', "offsetX": 550, "width": 620, "height": 900, "finishReason": "length"},
         ],
     }
+    stream = asyncio.run(htr.transcribe_html(None, stream=True))
+    assert stream.headers["server-timing"].startswith("htr_preprocess;dur=")
     config.max_model_len = 8192
     with pytest.raises(HTTPException) as error:
         asyncio.run(htr.transcribe_html(None))
