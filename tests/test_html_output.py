@@ -101,6 +101,7 @@ def test_html_transcription_preserves_crop_order_and_budget(html_output, monkeyp
     }
     stream = asyncio.run(htr.transcribe_html(None, stream=True))
     assert stream.headers["server-timing"].startswith("htr_preprocess;dur=")
+    assert stream.headers["x-htr-fragment-ids"] == "left-id, right-id"
     config.max_model_len = 8192
     with pytest.raises(HTTPException) as error:
         asyncio.run(htr.transcribe_html(None))

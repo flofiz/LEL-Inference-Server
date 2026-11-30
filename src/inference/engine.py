@@ -307,7 +307,11 @@ class HTREngine:
             {"offsetX": offset, "width": round(1000 / ratios[0]), "height": round(1000 / ratios[1])}
             for _, ratios, offset in crops
         ]
-        outputs = [self.engine.generate(inputs, sampling, request_id=random_uuid()) for inputs, _, _ in crops]
+        request_ids = [random_uuid() for _ in crops]
+        outputs = [
+            self.engine.generate(inputs, sampling, request_id=request_id)
+            for (inputs, _, _), request_id in zip(crops, request_ids, strict=True)
+        ]
         if stream:
             return StreamingResponse(
                 stream_html_fragments(metadata, pages, outputs),
@@ -316,6 +320,7 @@ class HTREngine:
                     "X-Accel-Buffering": "no",
                     "Cache-Control": "no-cache, no-transform",
                     "Server-Timing": f"htr_preprocess;dur={preprocess_ms:.3f}",
+                    "X-HTR-Fragment-Ids": ", ".join(request_ids),
                 },
             )
 

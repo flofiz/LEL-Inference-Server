@@ -53,6 +53,7 @@ async def measure(client, image, filename, mime, max_ttft, max_duration):
     preprocess_seconds = None
     pages = None
     finished = {}
+    first_by_page = {}
 
     async def trace(event, info):
         nonlocal body_sent
@@ -73,6 +74,10 @@ async def measure(client, image, filename, mime, max_ttft, max_duration):
                     timing = PREPROCESS_TIMING.search(response.headers.get("server-timing", ""))
                     if timing is not None:
                         preprocess_seconds = float(timing[1]) / 1000
+                    fragment_ids = [
+                        value.strip() for value in response.headers.get("x-htr-fragment-ids", "").split(",")
+                        if value.strip()
+                    ]
                     async for line in response.aiter_lines():
                         if not line:
                             continue
@@ -81,15 +86,19 @@ async def measure(client, image, filename, mime, max_ttft, max_duration):
                         if kind == "metadata":
                             metadata_at = perf_counter() - started
                             pages = {page["pageIndex"] for page in event["pages"]}
-                        elif kind == "delta" and first is None and event.get("html"):
+                        elif kind == "delta" and event.get("html"):
                             if metadata_at is None:
                                 raise RuntimeError("first HTML event arrived before metadata")
-                            first = perf_counter() - started
-                            first_token_deadline.reschedule(None)
+                            page_index = event["pageIndex"]
+                            if page_index not in first_by_page:
+                                first_by_page[page_index] = perf_counter() - started
+                            if first is None:
+                                first = first_by_page[page_index]
+                                first_token_deadline.reschedule(None)
                         elif kind == "error":
                             raise RuntimeError(f"generation failed on fragment {event.get('pageIndex')}")
                         elif kind == "done":
-                            finished[event["pageIndex"]] = event["finishReason"]
+                            finished[event["pageIndex"]] = (event["finishReason"], perf_counter() - started)
                         elif kind == "complete":
                             if first is None or not pages or finished.keys() != pages:
                                 raise RuntimeError("incomplete or empty transcription")
@@ -100,7 +109,19 @@ async def measure(client, image, filename, mime, max_ttft, max_duration):
                                 "metadata_seconds": metadata_at,
                                 "preprocess_seconds": preprocess_seconds,
                                 "metadata_to_first_html_seconds": first - metadata_at,
-                                "fragments": len(pages), "truncated": sum(r == "length" for r in finished.values()),
+                                "fragments": len(pages),
+                                "truncated": sum(reason == "length" for reason, _ in finished.values()),
+                                "fragment_timings": [
+                                    {
+                                        "page_index": page_index,
+                                        "request_id": fragment_ids[page_index]
+                                        if 0 <= page_index < len(fragment_ids) else None,
+                                        "ttft_seconds": first_by_page.get(page_index),
+                                        "duration_seconds": finished[page_index][1],
+                                        "finish_reason": finished[page_index][0],
+                                    }
+                                    for page_index in sorted(pages)
+                                ],
                             }
     except TimeoutError as exc:
         phase = "first delta" if first is None else "complete response"
@@ -113,7 +134,7 @@ def percentile(values, fraction):
     return sorted(values)[max(0, math.ceil(len(values) * fraction) - 1)] if values else None
 
 
-async def wave(run_request, size, *, concurrency=None):
+async def wave(run_request, size, *, concurrency=None, include_details=False):
     concurrency = size if concurrency is None else concurrency
     slots = asyncio.Semaphore(concurrency)
     failed = False
@@ -134,6 +155,7 @@ async def wave(run_request, size, *, concurrency=None):
                 **row,
                 "client_wait_seconds": client_wait,
                 "lot_ttft_seconds": client_wait + row["ttft_seconds"],
+                "lot_duration_seconds": client_wait + row["duration_seconds"],
             }
 
     tasks = [asyncio.create_task(upload()) for _ in range(size)]
@@ -150,7 +172,7 @@ async def wave(run_request, size, *, concurrency=None):
     rows = [row for row in outcomes if isinstance(row, dict)]
     failures = [f"{type(exc).__name__}: {exc}" for exc in outcomes if isinstance(exc, Exception)]
     elapsed = perf_counter() - started
-    return {
+    report = {
         "concurrent_images": concurrency, "planned_images": size, "completed": len(rows),
         "cancelled": sum(isinstance(row, asyncio.CancelledError) for row in outcomes),
         "errors": failures, "wall_seconds": elapsed, "images_per_second": len(rows) / elapsed,
@@ -171,6 +193,9 @@ async def wave(run_request, size, *, concurrency=None):
         ),
         "duration_p95_seconds": percentile([row["duration_seconds"] for row in rows], 0.95),
     }
+    if include_details:
+        report["image_timings"] = rows
+    return report
 
 
 async def healthy(client):
@@ -211,9 +236,14 @@ async def run(args):
             workload = iter(images) if args.fixed_lot else cycle(images)
 
             async def request():
-                return await measure(client, *next(workload), args.max_ttft, args.max_duration)
+                image = next(workload)
+                try:
+                    row = await measure(client, *image, args.max_ttft, args.max_duration)
+                except (RuntimeError, httpx.HTTPError) as exc:
+                    raise RuntimeError(f"{image[1]}: {exc}") from exc
+                return {"filename": image[1], **row}
 
-            result = await wave(request, size, concurrency=concurrency)
+            result = await wave(request, size, concurrency=concurrency, include_details=args.fixed_lot)
             result["healthy_after"] = await healthy(client)
             report["waves"].append(result)
             save()
@@ -238,6 +268,15 @@ async def run(args):
                         f"throughput={result['images_per_second']:.2f} images/s",
                         flush=True,
                     )
+                    slowest = sorted(result["image_timings"], key=lambda row: row["lot_duration_seconds"], reverse=True)
+                    for row in slowest[:3]:
+                        ids = ", ".join(fragment["request_id"] or "n/a" for fragment in row["fragment_timings"])
+                        print(
+                            f"  {row['filename']}: first HTML from lot start={row['lot_ttft_seconds']:.2f}s; "
+                            f"finished at={row['lot_duration_seconds']:.2f}s; "
+                            f"request duration={row['duration_seconds']:.2f}s; fragment IDs={ids}",
+                            flush=True,
+                        )
             if result["errors"] or result["completed"] != size or not result["healthy_after"]:
                 report["stopped"] = "wave failed or exceeded the latency budget"
                 break

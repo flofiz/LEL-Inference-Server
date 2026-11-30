@@ -31,11 +31,15 @@ def test_http_benchmark_counts_crops_not_uploads(benchmark, timing):
         headers = {"Content-Type": "application/x-ndjson"}
         if timing is not None:
             headers["Server-Timing"] = timing
+            headers["X-HTR-Fragment-Ids"] = "left-id, right-id"
         return httpx.Response(200, headers=headers, text="\n".join(json.dumps(event) for event in events))
 
     async def run():
         async with httpx.AsyncClient(base_url=benchmark.LOCAL, transport=httpx.MockTransport(endpoint)) as client:
-            return await benchmark.wave(lambda: benchmark.measure(client, b"image", "page.jpg", "image/jpeg", 5, 10), 3)
+            return await benchmark.wave(
+                lambda: benchmark.measure(client, b"image", "page.jpg", "image/jpeg", 5, 10),
+                3, include_details=True,
+            )
 
     result = asyncio.run(run())
     assert result["completed"] == 3
@@ -44,6 +48,11 @@ def test_http_benchmark_counts_crops_not_uploads(benchmark, timing):
     assert 0 <= result["metadata_p95_seconds"] <= result["ttft_p95_seconds"]
     assert 0 <= result["metadata_to_first_html_p95_seconds"] <= result["ttft_p95_seconds"]
     assert result["preprocess_p95_seconds"] == (0.1255 if timing is not None else None)
+    left, right = result["image_timings"][0]["fragment_timings"]
+    assert left["request_id"] == ("left-id" if timing is not None else None)
+    assert right["request_id"] == ("right-id" if timing is not None else None)
+    assert left["page_index"] == 0 and left["ttft_seconds"] is None and left["finish_reason"] == "length"
+    assert right["page_index"] == 1 and 0 < right["ttft_seconds"] <= right["duration_seconds"]
 
 
 def test_http_benchmark_cancels_remaining_requests_on_first_failure(benchmark):
@@ -125,6 +134,7 @@ def test_fixed_lot_replays_each_input_once_per_level(benchmark, monkeypatch, tmp
             "ttft_seconds": 0.5, "duration_seconds": 1, "fragments": 1, "truncated": 0,
             "metadata_seconds": 0.2, "preprocess_seconds": None,
             "metadata_to_first_html_seconds": 0.3,
+            "fragment_timings": [{"request_id": "test-id"}],
         }
 
     monkeypatch.setattr(benchmark, "healthy", healthy)
@@ -142,6 +152,7 @@ def test_fixed_lot_replays_each_input_once_per_level(benchmark, monkeypatch, tmp
     results = json.loads(output.read_text())["waves"]
     assert [result["concurrent_images"] for result in results] == [1, 2, 3]
     assert [result["completed"] for result in results] == [3, 3, 3]
+    assert [row["filename"] for row in results[-1]["image_timings"]] == [path.name for path in paths]
 
 
 def test_resize_respects_qwen_budget_including_double_page_overlap(benchmark, tmp_path):

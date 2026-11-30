@@ -370,6 +370,13 @@ client comprise), `wall_seconds` et `images_per_second`. Le
 `ttft_p95_seconds` historique et les timeouts restent mesurés par requête,
 à partir de son envoi par le benchmark.
 
+Le mode `--fixed-lot` affiche les trois fichiers qui terminent le plus tard
+et garde les mesures par fichier et par fragment dans `waves[].image_timings`.
+Chaque `fragment_timings[].request_id` correspond au `request_id` du log
+`HTR_HTML_TIMING` (l'identifiant est transmis par `X-HTR-Fragment-Ids` dans
+l'ordre des fragments). Un ancien serveur ne renvoie pas ces identifiants ;
+les chronos individuels restent disponibles.
+
 Le flux HTML écrit également une ligne `HTR_HTML_TIMING` par fragment
 terminé, sans contenu OCR ni image. Pour isoler un essai :
 
