@@ -31,6 +31,11 @@ Il réutilise les extensions CUDA de la roue Linux x86-64 officielle
 avec la version locale `0.34.0+lel.pbd`, sans compilation CUDA. Un checkout
 existant à une autre révision n'est ni changé ni écrasé.
 
+L'installation editable utilise `uv --no-config` pour ne pas hériter
+du `match-runtime = true` du projet : vLLM génère ses métadonnées de build
+dynamiquement et `uv` ne peut pas y résoudre cet appariement. Le build
+sans isolation utilise le PyTorch CUDA déjà présent et vérifié dans `.venv`.
+
 **Ne pas exécuter `uv sync` après l'installation du fork**, ni utiliser
 `uv run` sans `--no-sync` : la résolution du dépôt pointe toujours vers la
 roue PyPI. Si elle a repris la place du fork, relancer l'installateur. Ne pas

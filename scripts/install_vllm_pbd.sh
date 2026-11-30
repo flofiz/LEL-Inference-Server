@@ -37,6 +37,8 @@ printf '%s  %s\n' "$wheel_hash" "$wheel" | sha256sum --check
 "$python_bin" -c 'import torch; assert torch.__version__ == "2.14.0+cu130", torch.__version__'
 uv pip install --python "$python_bin" 'setuptools>=77.0.3,<81' 'setuptools-scm>=8.0' \
     'setuptools-rust>=1.9.0' 'packaging>=24.2' 'cmake>=3.26.1' ninja wheel jinja2
+# The fork has dynamic metadata. Do not inherit the stock project's
+# match-runtime build dependency; the checked CUDA torch is already installed.
 VLLM_USE_PRECOMPILED=1 VLLM_VERSION_OVERRIDE=0.34.0+lel.pbd VLLM_PRECOMPILED_WHEEL_LOCATION="$wheel" \
-    uv pip install --python "$python_bin" -e "$fork" --reinstall-package vllm --no-build-isolation --no-deps
+    uv --no-config pip install --python "$python_bin" -e "$fork" --reinstall-package vllm --no-build-isolation --no-deps
 PYTHONPATH="$PWD/src" "$python_bin" -m inference.pbd_runtime
