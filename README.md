@@ -355,6 +355,21 @@ Le rapport affiche aussi trois p95 mesurés par requête :
 
 Ces p95 sont calculés séparément ; ils ne s'additionnent pas.
 
+Pour comparer des plafonds de concurrence **sur le même lot**, échauffer le
+serveur avec une requête, puis utiliser `--fixed-lot` :
+
+```bash
+.venv/bin/python scripts/benchmark_html_http.py --fixed-lot \
+  --image /chemin/vers/43-scans/*.jpg --levels 8 16 43 --output pbd-lot-fixe.json
+```
+
+Chaque niveau envoie toutes les images fournies une fois, dans le même ordre.
+Une nouvelle image part dès qu'une requête se termine. Comparer
+`lot_ttft_p95_seconds` (premier HTML depuis le lancement du lot, attente
+client comprise), `wall_seconds` et `images_per_second`. Le
+`ttft_p95_seconds` historique et les timeouts restent mesurés par requête,
+à partir de son envoi par le benchmark.
+
 Le flux HTML écrit également une ligne `HTR_HTML_TIMING` par fragment
 terminé, sans contenu OCR ni image. Pour isoler un essai :
 

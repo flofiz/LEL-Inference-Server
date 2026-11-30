@@ -113,9 +113,30 @@ def percentile(values, fraction):
     return sorted(values)[max(0, math.ceil(len(values) * fraction) - 1)] if values else None
 
 
-async def wave(run_request, size):
+async def wave(run_request, size, *, concurrency=None):
+    concurrency = size if concurrency is None else concurrency
+    slots = asyncio.Semaphore(concurrency)
+    failed = False
     started = perf_counter()
-    tasks = [asyncio.create_task(run_request()) for _ in range(size)]
+
+    async def upload():
+        nonlocal failed
+        async with slots:
+            if failed:
+                raise asyncio.CancelledError
+            client_wait = perf_counter() - started
+            try:
+                row = await run_request()
+            except Exception:
+                failed = True
+                raise
+            return {
+                **row,
+                "client_wait_seconds": client_wait,
+                "lot_ttft_seconds": client_wait + row["ttft_seconds"],
+            }
+
+    tasks = [asyncio.create_task(upload()) for _ in range(size)]
     try:
         _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
         for task in pending:
@@ -130,13 +151,15 @@ async def wave(run_request, size):
     failures = [f"{type(exc).__name__}: {exc}" for exc in outcomes if isinstance(exc, Exception)]
     elapsed = perf_counter() - started
     return {
-        "concurrent_images": size, "completed": len(rows),
+        "concurrent_images": concurrency, "planned_images": size, "completed": len(rows),
         "cancelled": sum(isinstance(row, asyncio.CancelledError) for row in outcomes),
         "errors": failures, "wall_seconds": elapsed, "images_per_second": len(rows) / elapsed,
         "completed_fragments": sum(row["fragments"] for row in rows),
         "truncated_fragments": sum(row["truncated"] for row in rows),
         "ttft_p50_seconds": percentile([row["ttft_seconds"] for row in rows], 0.5),
         "ttft_p95_seconds": percentile([row["ttft_seconds"] for row in rows], 0.95),
+        "client_wait_p95_seconds": percentile([row["client_wait_seconds"] for row in rows], 0.95),
+        "lot_ttft_p95_seconds": percentile([row["lot_ttft_seconds"] for row in rows], 0.95),
         "body_sent_p95_seconds": percentile([row["body_sent_seconds"] for row in rows if row.get("body_sent_seconds") is not None], 0.95),
         "post_upload_p95_seconds": percentile([row["post_upload_seconds"] for row in rows if row.get("post_upload_seconds") is not None], 0.95),
         "metadata_p95_seconds": percentile([row["metadata_seconds"] for row in rows], 0.95),
@@ -164,6 +187,7 @@ async def run(args):
     address = PUBLIC if args.public else LOCAL
     report = {
         "base_url": address, "images": descriptions, "resized_for_upload": args.resize,
+        "fixed_lot": args.fixed_lot,
         "http2_enabled": args.public and not args.http1,
         "max_ttft_seconds": args.max_ttft, "max_duration_seconds": args.max_duration, "waves": [],
     }
@@ -175,17 +199,21 @@ async def run(args):
         base_url=address, http2=args.public and not args.http1, timeout=None,
         limits=httpx.Limits(max_connections=max(args.levels), max_keepalive_connections=max(args.levels)),
     ) as client:
-        for index, size in enumerate(args.levels):
+        for index, concurrency in enumerate(args.levels):
             if not await healthy(client):
                 report["stopped"] = "health check failed before wave"
                 break
-            print(f"Starting {size} concurrent uploads", flush=True)
-            workload = cycle(images)
+            size = len(images) if args.fixed_lot else concurrency
+            if args.fixed_lot:
+                print(f"Starting {size} uploads with at most {concurrency} active", flush=True)
+            else:
+                print(f"Starting {size} concurrent uploads", flush=True)
+            workload = iter(images) if args.fixed_lot else cycle(images)
 
             async def request():
                 return await measure(client, *next(workload), args.max_ttft, args.max_duration)
 
-            result = await wave(request, size)
+            result = await wave(request, size, concurrency=concurrency)
             result["healthy_after"] = await healthy(client)
             report["waves"].append(result)
             save()
@@ -202,6 +230,14 @@ async def run(args):
                     f"metadata -> first HTML={seconds('metadata_to_first_html_p95_seconds')}",
                     flush=True,
                 )
+                if args.fixed_lot:
+                    print(
+                        f"  p95 from lot start: first HTML={seconds('lot_ttft_p95_seconds')}; "
+                        f"client wait p95={seconds('client_wait_p95_seconds')}; "
+                        f"whole lot={seconds('wall_seconds')}; "
+                        f"throughput={result['images_per_second']:.2f} images/s",
+                        flush=True,
+                    )
             if result["errors"] or result["completed"] != size or not result["healthy_after"]:
                 report["stopped"] = "wave failed or exceeded the latency budget"
                 break
@@ -214,7 +250,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, nargs="+", required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--levels", type=int, nargs="+", default=[1, 4, 8, 16, 32, 48, 64, 96, 128])
+    parser.add_argument("--levels", type=int, nargs="+",
+                        help="Concurrent uploads, or active-upload caps with --fixed-lot")
+    parser.add_argument("--fixed-lot", action="store_true",
+                        help="Replay every supplied image once per level, filling slots as requests finish")
     parser.add_argument("--max-ttft", type=float, default=60.0)
     parser.add_argument("--max-duration", type=float, default=600.0)
     parser.add_argument("--cooldown", type=float, default=10.0)
@@ -222,8 +261,15 @@ if __name__ == "__main__":
     parser.add_argument("--http1", action="store_true", help="Disable HTTP/2 negotiation on the public route")
     parser.add_argument("--resize", action="store_true", help="Resize uploads to the Qwen image budget (requires Pillow)")
     args = parser.parse_args()
+    if args.levels is None:
+        args.levels = [1, 4, 8, 16, 32, 48, 64, 96, 128]
+        if args.fixed_lot:
+            limit = min(len(args.image), 128)
+            args.levels = sorted({n for n in args.levels if n <= limit} | {limit})
     if args.levels != sorted(set(args.levels)) or not all(1 <= n <= 128 for n in args.levels):
         parser.error("levels must be increasing, distinct and between 1 and 128")
+    if args.fixed_lot and max(args.levels) > len(args.image):
+        parser.error("with --fixed-lot, no level may exceed the number of supplied images")
     if not all(math.isfinite(t) for t in (args.max_ttft, args.max_duration, args.cooldown)) or not (
         0 < args.max_ttft <= args.max_duration and args.cooldown >= 0
     ):
