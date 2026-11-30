@@ -123,6 +123,15 @@ def hf_override(policy, config):
 def engine_options(policy, kwargs, *, mtp_tokens=1):
     if type(mtp_tokens) is not int or mtp_tokens not in MTP_SETTINGS:
         raise ValueError("RSWA supports MTP K=0, 1, 2 or 3")
+    kwargs = dict(kwargs)
+    vision_graph = kwargs.pop("vision_cuda_graph", False)
+    if type(vision_graph) is not bool or (vision_graph and not policy.is_pbd):
+        raise ValueError("vision_cuda_graph must be a boolean and is only supported on PBD")
+    vision_backend = kwargs.get("mm_encoder_attn_backend", "TORCH_SDPA")
+    if vision_backend != "TORCH_SDPA" and not (policy.is_pbd and vision_backend == "FLASH_ATTN"):
+        raise ValueError("RSWA mm_encoder_attn_backend must be TORCH_SDPA or FLASH_ATTN (PBD only)")
+    if vision_graph and vision_backend != "FLASH_ATTN":
+        raise ValueError("PBD vision_cuda_graph requires mm_encoder_attn_backend=FLASH_ATTN")
     options = {
         "attention_config": {"backend": BACKEND},
         "speculative_config": {
@@ -130,8 +139,8 @@ def engine_options(policy, kwargs, *, mtp_tokens=1):
         } if mtp_tokens else None,
         "enable_prefix_caching": False,
         "async_scheduling": False,
-        "enforce_eager": True,
-        "mm_encoder_attn_backend": "TORCH_SDPA",
+        "enforce_eager": not vision_graph,
+        "mm_encoder_attn_backend": vision_backend,
         "mm_processor_cache_gb": 0,
         "dtype": "bfloat16",
         "kv_cache_dtype": "auto",
@@ -147,6 +156,17 @@ def engine_options(policy, kwargs, *, mtp_tokens=1):
     }
     if "hf_overrides" in kwargs:
         raise ValueError("RSWA reserves hf_overrides")
+    if vision_graph:
+        options["compilation_config"] = {
+            "mode": 0,  # CompilationMode.NONE
+            "cudagraph_mode": "NONE",  # No decoder (target or draft) CUDA graphs.
+            "compile_mm_encoder": False,
+            "cudagraph_mm_encoder": True,
+            "encoder_cudagraph_token_budgets": [2048, 4096, 8192],
+            "encoder_cudagraph_max_vision_items_per_batch": 8,
+        }
+        limits = kwargs.pop("limit_mm_per_prompt", {"image": 1})
+        options["limit_mm_per_prompt"] = {**limits, "video": 0}
     for key, value in options.items():
         if key in kwargs and kwargs[key] != value:
             raise ValueError(f"RSWA requires {key}={value!r}, got {kwargs[key]!r}")
@@ -154,6 +174,31 @@ def engine_options(policy, kwargs, *, mtp_tokens=1):
     if not policy.is_pbd:
         result["hf_overrides"] = partial(hf_override, policy)
     return result
+
+
+def assert_vision_config(config, *, is_pbd, expected_graph=None):
+    model = config.model_config
+    mm = model.multimodal_config
+    backend = getattr(mm, "mm_encoder_attn_backend", None)
+    backend = getattr(backend, "name", backend)
+    allowed = ("TORCH_SDPA", "FLASH_ATTN") if is_pbd else ("TORCH_SDPA",)
+    if backend not in allowed or mm.mm_processor_cache_gb != 0:
+        raise RuntimeError("RSWA requires a supported vision backend and no multimodal processor cache")
+    comp = config.compilation_config
+    graph = comp.cudagraph_mm_encoder
+    if expected_graph is not None and graph is not expected_graph:
+        raise RuntimeError("Effective vision CUDA graph setting differs from the requested setting")
+    if graph:
+        if (
+            not is_pbd or backend != "FLASH_ATTN" or model.enforce_eager
+            or getattr(comp.mode, "name", comp.mode) not in (0, "NONE")
+            or getattr(comp.cudagraph_mode, "name", comp.cudagraph_mode) != "NONE"
+            or comp.compile_mm_encoder or mm.get_limit_per_prompt("video") != 0
+        ):
+            raise RuntimeError("RSWA requires PBD image-only CUDA graphs without torch.compile or decoder graphs")
+    elif not model.enforce_eager:
+        raise RuntimeError("RSWA requires eager execution unless vision-only CUDA graphs are enabled")
+    return backend, graph
 
 
 def assert_config(config, window, *, is_pbd=False):
@@ -194,12 +239,9 @@ def assert_config(config, window, *, is_pbd=False):
         raise RuntimeError("RSWA only supports single-GPU inference")
     if p.distributed_executor_backend != "mp":
         raise RuntimeError("RSWA requires the local mp executor")
-    if (not model.enforce_eager or config.scheduler_config.async_scheduling
+    if (config.scheduler_config.async_scheduling
             or config.cache_config.enable_prefix_caching
             or config.cache_config.cache_dtype not in ("auto", "bfloat16")
             or config.cache_config.mamba_ssm_cache_dtype != "float32"):
-        raise RuntimeError("RSWA requires eager synchronous execution, BF16 KV, FP32 recurrent state and no prefix cache")
-    mm = model.multimodal_config
-    if (mm is None or getattr(mm.mm_encoder_attn_backend, "name", mm.mm_encoder_attn_backend) != "TORCH_SDPA"
-            or mm.mm_processor_cache_gb != 0):
-        raise RuntimeError("RSWA requires a TORCH_SDPA vision encoder and no multimodal processor cache")
+        raise RuntimeError("RSWA requires synchronous execution, BF16 KV, FP32 recurrent state and no prefix cache")
+    assert_vision_config(config, is_pbd=is_pbd)

@@ -5,6 +5,7 @@ from functools import wraps
 import torch
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderAttention
 from vllm.model_executor.layers.attention.rswa_attention import RSWAAttention
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -14,7 +15,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import RSWAManager
 from vllm.v1.kv_cache_interface import MambaSpec, RSWASpec
 
-from inference.rswa_policy import PBD_TARGET, architectures, assert_config
+from inference.rswa_policy import PBD_TARGET, architectures, assert_config, assert_vision_config
 
 # EngineCore and GPU workers configure the vllm logger, not the root logger.
 logger = init_logger("vllm.rswa")
@@ -74,6 +75,19 @@ def _guard_forward(forward, window, role=None, *, is_pbd=False):
     return guarded
 
 
+def _observe_first_vision_replay(manager):
+    execute = manager.execute
+
+    def observe(*args, **kwargs):
+        output = execute(*args, **kwargs)
+        if manager.graph_hits > 0:
+            logger.info("RSWA vision CUDA graph replay: %s", manager.get_cumulative_stats())
+            del manager.execute
+        return output
+
+    manager.execute = observe
+
+
 class RSWAWorkerExtension:
     def rswa_inspect(self, window, is_pbd=False):
         config = self.vllm_config
@@ -86,6 +100,28 @@ class RSWAWorkerExtension:
             type(draft).__name__ != draft_arch if mtp_tokens else draft is not None
         ):
             raise RuntimeError("RSWA worker loaded an unexpected target or draft model")
+        vision_backend, vision_graph = assert_vision_config(config, is_pbd=is_pbd)
+        actual_backend = getattr(target.visual.attn_backend, "name", target.visual.attn_backend)
+        if actual_backend != vision_backend:
+            raise RuntimeError(f"RSWA vision worker uses {actual_backend}, expected {vision_backend}")
+        vision_flash_version = None
+        if vision_backend == "FLASH_ATTN":
+            attention_layers = [layer for layer in target.visual.modules() if isinstance(layer, MMEncoderAttention)]
+            versions = {layer._fa_version for layer in attention_layers if layer.attn_backend.name == vision_backend}
+            if len(versions) != 1 or None in versions or any(
+                layer.attn_backend.name != vision_backend for layer in attention_layers
+            ):
+                raise RuntimeError("PBD ViT has no consistent working FlashAttention backend")
+            vision_flash_version, = versions
+        if vision_graph:
+            runner = self.model_runner.model_state.encoder_runner
+            manager = runner.cudagraph_manager
+            if (
+                manager is None or not manager.is_captured() or not manager.supports_modality("image")
+                or manager.get_cumulative_stats()["num_budgets"] == 0
+            ):
+                raise RuntimeError("PBD requested vision CUDA graphs but captured no image graph")
+            _observe_first_vision_replay(manager)
 
         checked = {}
         models = [("target", target.language_model)]
@@ -123,6 +159,8 @@ class RSWAWorkerExtension:
         return {"rank": self.rank, "window": window, "target": len(checked["target"]),
                 "draft": len(checked.get("draft", ())), "gdn": len(gdn), "runtime_enforced": True,
                 "mtp_tokens": mtp_tokens,
-                "pbd": is_pbd,
+                 "pbd": is_pbd,
+                 "vision_backend": vision_backend, "vision_cuda_graph": vision_graph,
+                 "vision_flash_version": vision_flash_version,
                 "block_size": max(layer.get_kv_cache_spec(config).block_size
                                   for layer in checked["target"])}

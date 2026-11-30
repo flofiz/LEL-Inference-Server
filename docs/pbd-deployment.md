@@ -130,7 +130,46 @@ des patches du modèle. Garder `32` pour Qwen3.5 ; réduire `max_patches` pour
 diminuer la résolution maximale. Le budget s'applique à chaque image ou
 demi-page avant le traitement interne de vLLM.
 
-## 5. Revenir à la branche AR
+## 5. Tester FlashAttention et CUDA Graph sur le ViT (expérimental)
+
+Mesurer trois variantes sur les mêmes scans, à MTP, résolution et budget
+de batch constants. Conserver un résultat HTML de référence pour vérifier
+le texte et les coordonnées. La branche conserve SDPA et le mode eager
+par défaut ; cette procédure ne concerne que PBD BF16.
+
+1. **Référence :** `mm_encoder_attn_backend = "TORCH_SDPA"` et
+   `vision_cuda_graph = false`.
+2. **FlashAttention seul :** dans la table `[engine]` de `server.local.toml`,
+   définir `mm_encoder_attn_backend = "FLASH_ATTN"` et
+   `vision_cuda_graph = false`, puis redémarrer `lel`. `RSWA ready` doit
+   annoncer `vision_backend: FLASH_ATTN`, avec la version effective
+   (FA2 attendue sur l'A40). Aucun patch du fork n'est nécessaire.
+3. **FlashAttention + CUDA Graph vision :** arrêter le serveur et appliquer
+   le patch Python contrôlé par SHA256, sans `uv sync` ni recompilation :
+
+   ```bash
+   sudo systemctl stop lel
+   PYTHONPATH=src .venv/bin/python -m inference.pbd_runtime --apply-vision-graph
+   ```
+
+   En gardant `mm_encoder_attn_backend = "FLASH_ATTN"`, définir
+   `vision_cuda_graph = true` puis démarrer `lel`. Le patch du fork permet de
+   désactiver le verrou global `enforce_eager` uniquement avec
+   `compilation_config.mode=NONE` et `cudagraph_mode=NONE`. Le texte et le draft
+   restent en Triton RSWA, sans CUDA Graph ni `torch.compile`.
+
+Pour la troisième variante, `RSWA ready` doit indiquer
+`vision_cuda_graph: True`, et le premier rejeu effectif doit produire la
+ligne `RSWA vision CUDA graph replay` dans les logs du worker. Une capture
+réussie ne garantit pas de rejeu pour tous les batchs : ceux qui dépassent
+les budgets capturés (2 048, 4 096 ou 8 192 tokens visuels, 8 images max.)
+restent eager. Les graphes consomment de la VRAM : surveiller le KV cache
+et les préemptions en plus du TTFT et du débit. En cas d'OOM, d'échec de
+capture ou d'anomalie OCR, remettre `vision_cuda_graph = false` et
+redémarrer ; le patch peut rester dans le fork. Revenir à `TORCH_SDPA`
+pour restaurer la référence.
+
+## 6. Revenir à la branche AR
 
 Arrêter le service, basculer vers `feat/rswa`, réinstaller vLLM stock dans
 le venv avec `uv sync --reinstall-package vllm`, puis réappliquer le patch

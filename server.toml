@@ -10,6 +10,9 @@ limit_mm_per_prompt = { image = 1 }
 require_rswa = true
 mtp_tokens = 3
 enable_thinking = false
+# Experimental PBD vision acceleration; enable locally after A/B validation.
+mm_encoder_attn_backend = "TORCH_SDPA"
+vision_cuda_graph = false
 
 [preprocessing]
 patch_size = 32

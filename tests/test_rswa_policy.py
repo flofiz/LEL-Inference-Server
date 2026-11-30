@@ -145,3 +145,76 @@ def test_pbd_export_is_post_only_and_leaves_native_autoload(rswa_policy, export,
     policy = rswa_policy.discover(directory)
     assert policy.is_pbd and policy.box_position == "post" and policy.window == 512
     assert "hf_overrides" not in rswa_policy.engine_options(policy, {})
+
+
+def test_pbd_vision_flags_keep_decoder_and_draft_on_triton(rswa_policy):
+    policy = SimpleNamespace(is_pbd=True)
+    flash = {"mm_encoder_attn_backend": "FLASH_ATTN"}
+    options = rswa_policy.engine_options(policy, flash)
+    assert options["enforce_eager"] is True
+    assert options["mm_encoder_attn_backend"] == "FLASH_ATTN"
+    options = rswa_policy.engine_options(policy, flash | {"vision_cuda_graph": True}, mtp_tokens=3)
+    assert options["enforce_eager"] is False
+    assert "vision_cuda_graph" not in options
+    assert options["compilation_config"]["mode"] == 0
+    assert options["compilation_config"]["cudagraph_mode"] == "NONE"
+    assert options["compilation_config"]["cudagraph_mm_encoder"] is True
+    assert options["limit_mm_per_prompt"] == {"image": 1, "video": 0}
+    assert options["attention_config"]["backend"] == "TRITON_ATTN"
+    assert options["speculative_config"]["attention_backend"] == "TRITON_ATTN"
+
+    with pytest.raises(ValueError, match="FLASH_ATTN"):
+        rswa_policy.engine_options(policy, {"vision_cuda_graph": True})
+    with pytest.raises(ValueError, match="only supported on PBD"):
+        rswa_policy.engine_options(SimpleNamespace(is_pbd=False), flash | {"vision_cuda_graph": True})
+    with pytest.raises(ValueError, match="compilation_config"):
+        rswa_policy.engine_options(policy, flash | {"vision_cuda_graph": True, "compilation_config": {
+            "cudagraph_mode": "FULL",
+        }})
+
+
+def test_attests_effective_vision_only_graph(rswa_policy):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=False, multimodal_config=SimpleNamespace(
+            mm_encoder_attn_backend=SimpleNamespace(name="FLASH_ATTN"), mm_processor_cache_gb=0,
+            get_limit_per_prompt=lambda modality: 0 if modality == "video" else 1,
+        )),
+        compilation_config=SimpleNamespace(
+            mode=0, cudagraph_mode=SimpleNamespace(name="NONE"), compile_mm_encoder=False,
+            cudagraph_mm_encoder=True,
+        ),
+    )
+    attest = rswa_policy.assert_vision_config
+    assert attest(config, is_pbd=True, expected_graph=True) == ("FLASH_ATTN", True)
+    config.model_config.enforce_eager = True
+    with pytest.raises(RuntimeError, match="image-only"):
+        attest(config, is_pbd=True, expected_graph=True)
+    config.model_config.enforce_eager = False
+    config.compilation_config.cudagraph_mode.name = "FULL"
+    with pytest.raises(RuntimeError, match="decoder graphs"):
+        attest(config, is_pbd=True, expected_graph=True)
+    config.compilation_config.cudagraph_mm_encoder = False
+    with pytest.raises(RuntimeError, match="differs"):
+        attest(config, is_pbd=True, expected_graph=True)
+
+
+def test_vision_fork_patch_checks_hash_and_is_idempotent(rswa_policy, monkeypatch, tmp_path):
+    from inference import pbd_runtime
+
+    source = b"prefix\n" + pbd_runtime.VISION_EAGER_GUARD + b"suffix\n"
+    patched = source.replace(pbd_runtime.VISION_EAGER_GUARD, pbd_runtime.VISION_ONLY_GUARD)
+    target = tmp_path / pbd_runtime.VISION_CONFIG_PATH
+    target.parent.mkdir(parents=True)
+    target.write_bytes(source)
+    monkeypatch.setattr(pbd_runtime, "VISION_CONFIG_ORIGINAL", pbd_runtime.digest(source))
+    monkeypatch.setattr(pbd_runtime, "VISION_CONFIG_PATCHED", pbd_runtime.digest(patched))
+
+    with pytest.raises(RuntimeError, match="--apply-vision-graph"):
+        pbd_runtime.verify_vision_graph_patch(tmp_path)
+    pbd_runtime.verify_vision_graph_patch(tmp_path, apply=True)
+    pbd_runtime.verify_vision_graph_patch(tmp_path, apply=True)
+    assert target.read_bytes() == patched
+    target.write_bytes(b"unknown")
+    with pytest.raises(RuntimeError, match="Unexpected source hash"):
+        pbd_runtime.verify_vision_graph_patch(tmp_path, apply=True)
+    assert target.read_bytes() == b"unknown"

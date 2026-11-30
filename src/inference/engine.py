@@ -9,7 +9,7 @@ from fastapi import BackgroundTasks
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse, Response
-from inference.rswa_policy import assert_config, discover, engine_options
+from inference.rswa_policy import assert_config, assert_vision_config, discover, engine_options
 
 QWEN_VERSION = "qwen35"
 
@@ -101,6 +101,8 @@ class HTREngine:
         self.html_prompt = HTML_PBD_PROMPT if self.is_pbd else HTML_PROMPT
         self.tsv_prompt = QWEN35_PBD_USER if self.is_pbd else PROMPT
         self.mtp_tokens = mtp_tokens
+        self.vision_graph = kwargs.get("vision_cuda_graph", False)
+        self.vision_backend = kwargs.get("mm_encoder_attn_backend", "TORCH_SDPA")
         if self.rswa_policy is not None:
             kwargs = engine_options(self.rswa_policy, kwargs, mtp_tokens=mtp_tokens)
             os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
@@ -109,15 +111,18 @@ class HTREngine:
 
                 if mtp_tokens and not (Path(kwargs["model"]) / "mtp_weights.safetensors").is_file():
                     raise ValueError("PBD with MTP requires mtp_weights.safetensors")
-                verify_pbd_runtime(multi_step=mtp_tokens > 1)
+                verify_pbd_runtime(multi_step=mtp_tokens > 1, vision_graph=self.vision_graph)
             else:
                 from inference.rswa_patch import verify_or_apply
 
                 verify_or_apply(mtp3=mtp_tokens > 1)
         elif require_rswa:
             raise ValueError("HTR_REQUIRE_RSWA is set but the checkpoint has no RSWA manifest")
-        elif standard_mtp:
-            kwargs.setdefault("speculative_config", {"method": "mtp", "num_speculative_tokens": 2})
+        else:
+            if kwargs.pop("vision_cuda_graph", False):
+                raise ValueError("vision_cuda_graph is only supported on PBD")
+            if standard_mtp:
+                kwargs.setdefault("speculative_config", {"method": "mtp", "num_speculative_tokens": 2})
 
         from vllm.engine.arg_utils import AsyncEngineArgs
         from vllm.engine.async_llm_engine import AsyncLLMEngine
@@ -144,6 +149,9 @@ class HTREngine:
         else:
             config = args.create_engine_config()
             assert_config(config, self.rswa_policy.window, is_pbd=self.is_pbd)
+            backend, _ = assert_vision_config(config, is_pbd=self.is_pbd, expected_graph=self.vision_graph)
+            if backend != self.vision_backend:
+                raise RuntimeError(f"Effective vision backend {backend} differs from requested {self.vision_backend}")
             self.engine = AsyncLLMEngine.from_vllm_config(
                 config,
                 stat_loggers=stat_loggers,
@@ -167,6 +175,8 @@ class HTREngine:
             if (len(ranks) != 1 or ranks[0]["rank"] != 0 or ranks[0]["window"] != window
                     or ranks[0]["mtp_tokens"] != self.mtp_tokens
                     or ranks[0]["pbd"] is not self.is_pbd
+                    or ranks[0]["vision_backend"] != self.vision_backend
+                    or ranks[0]["vision_cuda_graph"] is not self.vision_graph
                     or not ranks[0]["runtime_enforced"]):
                 raise RuntimeError(f"Missing or incompatible RSWA worker attestation: {ranks!r}")
         except Exception:
