@@ -107,12 +107,21 @@ def test_html_transcription_preserves_crop_order_and_budget(html_output, monkeyp
     assert error.value.status_code == 503
 
 
-def test_html_stream_keeps_each_crops_deltas_ordered(html_output):
+def test_html_stream_keeps_each_crops_deltas_ordered(html_output, caplog):
+    caplog.set_level("INFO", logger="ray.serve")
+
     async def run():
         right_ready = asyncio.Event()
 
         def result(text, reason=None):
-            return SimpleNamespace(outputs=[SimpleNamespace(text=text, finish_reason=reason)])
+            return SimpleNamespace(
+                outputs=[SimpleNamespace(text=text, finish_reason=reason)],
+                request_id="test-fragment", prompt_token_ids=[1, 2, 3],
+                metrics=SimpleNamespace(
+                    queued_ts=10.0, scheduled_ts=12.0, first_token_ts=15.0, last_token_ts=19.0,
+                    first_token_latency=5.5, num_generation_tokens=24, num_preemptions=1,
+                ),
+            )
 
         async def left():
             yield result("<table>")
@@ -136,6 +145,13 @@ def test_html_stream_keeps_each_crops_deltas_ordered(html_output):
         0: "stop", 1: "length",
     }
     assert events[-1] == {"type": "complete"}
+    timings = [r.getMessage() for r in caplog.records if r.getMessage().startswith("HTR_HTML_TIMING ")]
+    assert len(timings) == 2
+    for timing in timings:
+        assert "request_id=test-fragment" in timing
+        assert "prompt_tokens=3 generated_tokens=24 preemptions=1" in timing
+        assert "queue_s=2.000 prefill_s=3.000 decode_s=4.000 engine_ttft_s=5.500" in timing
+        assert "first_html_s=n/a" not in timing
 
 
 def test_closing_html_stream_cancels_active_generation(html_output):

@@ -355,6 +355,22 @@ Le rapport affiche aussi trois p95 mesurés par requête :
 
 Ces p95 sont calculés séparément ; ils ne s'additionnent pas.
 
+Le flux HTML écrit également une ligne `HTR_HTML_TIMING` par fragment
+terminé, sans contenu OCR ni image. Pour isoler un essai :
+
+```bash
+grep -h 'HTR_HTML_TIMING ' /tmp/ray/session_latest/logs/serve/*VLLMPredictDeployment*.log | tail -n 100
+```
+
+`queue_s` mesure l'attente dans le moteur jusqu'à la première planification ;
+`prefill_s` va de cette planification au premier token côté moteur (y compris
+les interruptions entre étapes de prefill), pas le temps CUDA pur.
+`engine_ttft_s` est le TTFT vu par vLLM ; `first_html_s` mesure le délai entre
+le démarrage du fragment côté serveur et le premier HTML non vide. Leurs
+points de départ diffèrent : un écart n'est pas une mesure pure du holdback.
+`prompt_tokens`, `generated_tokens` et `preemptions` aident à comparer les
+fragments. Les champs internes valent `n/a` si vLLM ne fournit pas ses stats.
+
 ### Matrice locale A40 : K=0/1/2/3, concurrence et budget par itération
 
 Cette mesure utilise le moteur **sans Ray HTTP, sans upload et sans proxy**.
