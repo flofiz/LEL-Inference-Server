@@ -58,7 +58,8 @@ LINE = rf"{LATIN_CHARS}\t{COORD}\t{COORD}\t{COORD}\t{COORD}\t{ANGLE}\n"
 guided_regex = rf"```tsv\n{LINE}+```"
 class HTREngine:
     def __init__(self, name, *, require_rswa=False, standard_mtp=False, enable_thinking=False,
-                 stat_loggers=None, mtp_tokens=1, patch_size=None, max_patches=None, **kwargs):
+                 stat_loggers=None, mtp_tokens=1, patch_size=None, max_patches=None,
+                 benchmark_diagnostics=False, **kwargs):
         """
         Construct a VLLM deployment.
 
@@ -97,6 +98,13 @@ class HTREngine:
         self.image_settings = image_settings(QWEN_VERSION, patch_size=patch_size, max_patches=max_patches)
         self.logger = logging.getLogger("ray.serve")
         self.rswa_policy = discover(kwargs["model"])
+        if type(benchmark_diagnostics) is not bool or (benchmark_diagnostics and self.rswa_policy is None):
+            raise ValueError("benchmark_diagnostics must be a boolean and requires RSWA")
+        self.benchmark_diagnostics = benchmark_diagnostics
+        if benchmark_diagnostics:
+            if kwargs.get("disable_log_stats"):
+                raise ValueError("benchmark_diagnostics requires vLLM request statistics")
+            kwargs.setdefault("per_request_spec_decode_metrics", "summary")
         self.is_pbd = self.rswa_policy is not None and self.rswa_policy.is_pbd
         self.html_prompt = HTML_PBD_PROMPT if self.is_pbd else HTML_PROMPT
         self.tsv_prompt = QWEN35_PBD_USER if self.is_pbd else PROMPT
@@ -184,6 +192,35 @@ class HTREngine:
             raise
         self.logger.info("RSWA ready: %s", ranks[0])
         return ranks[0]
+
+    def benchmark_requested(self, request):
+        return (
+            getattr(self, "benchmark_diagnostics", False)
+            and request.headers.get("x-htr-benchmark") == "1"
+            and request.client is not None
+            and request.client.host in {"127.0.0.1", "::1"}
+            and request.url.hostname in {"127.0.0.1", "::1", "localhost"}
+        )
+
+    async def benchmark_snapshot(self, request):
+        if not self.benchmark_requested(request):
+            raise HTTPException(404)
+        config = self.engine.vllm_config
+        ranks = await self.engine.collective_rpc("rswa_benchmark_snapshot", timeout=10)
+        result, = ranks
+        return {
+            "settings": {
+                "model": self.name,
+                "mtp_tokens": self.mtp_tokens,
+                "vision_backend": self.vision_backend,
+                "vision_cuda_graph": self.vision_graph,
+                "encoder_profiling": config.observability_config.enable_mm_processor_stats,
+                "max_num_batched_tokens": config.scheduler_config.max_num_batched_tokens,
+                "max_num_seqs": config.scheduler_config.max_num_seqs,
+                **self.image_settings,
+            },
+            **result,
+        }
 
     def shutdown(self):
         engine = getattr(self, "engine", None)
@@ -324,7 +361,7 @@ class HTREngine:
         ]
         if stream:
             return StreamingResponse(
-                stream_html_fragments(metadata, pages, outputs),
+                stream_html_fragments(metadata, pages, outputs, diagnostics=self.benchmark_requested(request)),
                 media_type="application/x-ndjson",
                 headers={
                     "X-Accel-Buffering": "no",

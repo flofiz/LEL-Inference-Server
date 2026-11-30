@@ -135,7 +135,7 @@ def test_html_stream_keeps_each_crops_deltas_ordered(html_output, caplog):
 
         pages = [{"offsetX": 0}, {"offsetX": 100}]
         return [json.loads(line) async for line in html_output.stream_html_fragments(
-            {"imageWidth": 200}, pages, [left(), right()]
+            {"imageWidth": 200}, pages, [left(), right()], diagnostics=True,
         )]
 
     events = asyncio.run(run())
@@ -146,6 +146,7 @@ def test_html_stream_keeps_each_crops_deltas_ordered(html_output, caplog):
         0: "stop", 1: "length",
     }
     assert events[-1] == {"type": "complete"}
+    assert all(event["timing"]["prefill_s"] == 3.0 for event in events if event["type"] == "done")
     timings = [r.getMessage() for r in caplog.records if r.getMessage().startswith("HTR_HTML_TIMING ")]
     assert len(timings) == 2
     for timing in timings:
@@ -173,3 +174,22 @@ def test_closing_html_stream_cancels_active_generation(html_output):
         assert closed.is_set()
 
     asyncio.run(run())
+
+
+def test_benchmark_diagnostics_requires_enabled_local_request(html_output):
+    from inference.engine import HTREngine
+
+    htr = HTREngine.__new__(HTREngine)
+    request = SimpleNamespace(
+        headers={"x-htr-benchmark": "1"},
+        client=SimpleNamespace(host="127.0.0.1"),
+        url=SimpleNamespace(hostname="127.0.0.1"),
+    )
+    assert not htr.benchmark_requested(request)
+    htr.benchmark_diagnostics = True
+    assert htr.benchmark_requested(request)
+    request.url.hostname = "lel.cotedor.fr"
+    assert not htr.benchmark_requested(request)
+    request.url.hostname = "127.0.0.1"
+    request.client.host = "192.0.2.1"
+    assert not htr.benchmark_requested(request)

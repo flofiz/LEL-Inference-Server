@@ -169,6 +169,31 @@ capture ou d'anomalie OCR, remettre `vision_cuda_graph = false` et
 redémarrer ; le patch peut rester dans le fork. Revenir à `TORCH_SDPA`
 pour restaurer la référence.
 
+### Rapport de diagnostic (sans collecte manuelle des logs)
+
+Dans la section `[engine]` de `server.local.toml`, activer temporairement
+`benchmark_diagnostics = true`, redémarrer `lel`, puis exécuter sur l'A40,
+sans autre charge :
+
+```bash
+scans=(../Experiment_data/*.jpg)
+.venv/bin/python scripts/benchmark_html_http.py --fixed-lot --warmup --diagnostics \
+  --image "${scans[@]:0:43}" --levels 8 43 --output pbd-diagnostic.json
+```
+
+`--warmup` lance une vague non mesurée à la concurrence de chaque palier.
+Le JSON contient les chronos vLLM par fragment (file, prefill, décodage,
+tokens, préemptions), les stats MTP si disponibles et le delta des
+hits/misses CUDA Graph du worker, hors échauffement.
+
+Pour profiler séparément la vision, ajouter aussi
+`enable_mm_processor_stats = true` et redémarrer. Le chrono vLLM synchronise
+le GPU autour du forward visuel et répartit ce temps entre les requêtes
+du batch. Cette mesure peut perturber les perfs : comparer les variantes
+avec le même réglage, et conserver les mesures de débit avec le profilage
+désactivé. Ne pas soustraire ce chrono du p95 prefill, qui inclut aussi la
+planification. Désactiver les deux réglages temporaires après les essais.
+
 ## 6. Revenir à la branche AR
 
 Arrêter le service, basculer vers `feat/rswa`, réinstaller vLLM stock dans

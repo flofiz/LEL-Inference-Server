@@ -89,6 +89,14 @@ def _observe_first_vision_replay(manager):
 
 
 class RSWAWorkerExtension:
+    def rswa_benchmark_snapshot(self):
+        runner = self.model_runner.model_state.encoder_runner
+        manager = runner.cudagraph_manager
+        return {
+            "vision_graph": manager.get_cumulative_stats() if manager is not None else None,
+            "encoder_timings": runner.get_encoder_timing_stats() if runner.enable_timing else None,
+        }
+
     def rswa_inspect(self, window, is_pbd=False):
         config = self.vllm_config
         assert_config(config, window, is_pbd=is_pbd)

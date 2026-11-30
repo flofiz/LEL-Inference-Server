@@ -71,6 +71,10 @@ class VLLMPredictDeployment:
     async def transcribe_html_stream(self, request: Request) -> Response:
         return await self.engine.transcribe_html(request, stream=True)
 
+    @app.post("/benchmark/diagnostics", include_in_schema=False)
+    async def benchmark_diagnostics(self, request: Request):
+        return await self.engine.benchmark_snapshot(request)
+
     @app.get("/demo", include_in_schema=False)
     async def demo(self) -> FileResponse:
         return FileResponse(

@@ -128,7 +128,8 @@ def test_fixed_lot_replays_each_input_once_per_level(benchmark, monkeypatch, tmp
     async def healthy(client):
         return True
 
-    async def measure(client, image, filename, mime, max_ttft, max_duration):
+    async def measure(client, image, filename, mime, max_ttft, max_duration, *, diagnostics):
+        assert not diagnostics
         seen.append(filename)
         return {
             "ttft_seconds": 0.5, "duration_seconds": 1, "fragments": 1, "truncated": 0,
@@ -147,12 +148,60 @@ def test_fixed_lot_replays_each_input_once_per_level(benchmark, monkeypatch, tmp
     asyncio.run(benchmark.run(SimpleNamespace(
         image=paths, resize=False, public=False, http1=False, fixed_lot=True,
         max_ttft=5, max_duration=10, levels=[1, 2, 3], cooldown=0, output=output,
+        diagnostics=False, warmup=True,
     )))
-    assert seen == [path.name for path in paths] * 3
+    names = [path.name for path in paths]
+    assert seen == [name for cap in (1, 2, 3) for name in names[:cap] + names]
     results = json.loads(output.read_text())["waves"]
     assert [result["concurrent_images"] for result in results] == [1, 2, 3]
     assert [result["completed"] for result in results] == [3, 3, 3]
     assert [row["filename"] for row in results[-1]["image_timings"]] == [path.name for path in paths]
+
+
+def test_diagnostics_join_encoder_stats_and_subtract_graph_counters(benchmark):
+    fragment = {
+        "request_id": "fragment-id",
+        "server_timing": {"queue_s": 1.2, "prefill_s": 0.8, "decode_s": 2.7, "generated_tokens": 300},
+    }
+    before = {
+        "settings": {"vision_cuda_graph": True},
+        "vision_graph": {"graph_hits": 20, "graph_misses": 2},
+        "encoder_timings": {},
+    }
+    after = {
+        **before,
+        "vision_graph": {"graph_hits": 27, "graph_misses": 5, "token_budgets": [2048]},
+        "encoder_timings": {"fragment-id-aabbccdd": {"encoder_forward_secs": 0.064, "num_encoder_calls": 1}},
+    }
+    result = benchmark.summarize_diagnostics([{"fragment_timings": [fragment]}], before, after)
+    assert result["vision_graph"] == {"hits": 7, "misses": 3, "hit_rate": 0.7, "token_budgets": [2048]}
+    assert result["vllm_fragments"]["queue_s"]["p95"] == 1.2
+    assert result["vllm_fragments"]["prompt_tokens"]["samples"] == 0
+    assert result["encoder_forward_secs_per_request_share"]["p95"] == 0.064
+    assert fragment["encoder_profile"]["num_encoder_calls"] == 1
+
+
+def test_diagnostic_stream_collects_server_timing(benchmark):
+    def endpoint(request):
+        assert request.headers["x-htr-benchmark"] == "1"
+        events = [
+            {"type": "metadata", "pages": [{"pageIndex": 0}]},
+            {"type": "delta", "pageIndex": 0, "html": "<p>Text</p>"},
+            {"type": "done", "pageIndex": 0, "finishReason": "stop",
+             "timing": {"prefill_s": 0.2}, "speculative_decoding": {"num_draft_tokens": 50}},
+            {"type": "complete"},
+        ]
+        return httpx.Response(200, headers={"Content-Type": "application/x-ndjson",
+                                             "X-HTR-Fragment-Ids": "fragment-id"},
+                              text="\n".join(json.dumps(event) for event in events))
+
+    async def run():
+        async with httpx.AsyncClient(base_url=benchmark.LOCAL, transport=httpx.MockTransport(endpoint)) as client:
+            return await benchmark.measure(client, b"image", "page.jpg", "image/jpeg", 5, 10, diagnostics=True)
+
+    fragment, = asyncio.run(run())["fragment_timings"]
+    assert fragment["server_timing"]["prefill_s"] == 0.2
+    assert fragment["speculative_decoding"]["num_draft_tokens"] == 50
 
 
 def test_resize_respects_qwen_budget_including_double_page_overlap(benchmark, tmp_path):

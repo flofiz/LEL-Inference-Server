@@ -22,7 +22,7 @@ def unwrap_html_fragment(text):
     return _CLOSE_FENCE.sub("", text[opening.end():])
 
 
-def _log_fragment_timing(page_index, result, finish_reason, first_html_s, total_s):
+def _fragment_timing(result, first_html_s, total_s):
     stats = getattr(result, "metrics", None)
     prompt_tokens = getattr(result, "prompt_token_ids", None)
 
@@ -30,26 +30,30 @@ def _log_fragment_timing(page_index, result, finish_reason, first_html_s, total_
         begin, finish = getattr(stats, start, 0), getattr(stats, end, 0)
         return finish - begin if 0 < begin <= finish else None
 
-    def seconds(value):
-        return f"{value:.3f}" if value is not None else "n/a"
+    return {
+        "prompt_tokens": len(prompt_tokens) if prompt_tokens is not None else None,
+        "generated_tokens": getattr(stats, "num_generation_tokens", None),
+        "preemptions": getattr(stats, "num_preemptions", None),
+        "queue_s": duration("queued_ts", "scheduled_ts"),
+        "prefill_s": duration("scheduled_ts", "first_token_ts"),
+        "decode_s": duration("first_token_ts", "last_token_ts"),
+        "engine_ttft_s": getattr(stats, "first_token_latency", 0) or None,
+        "first_html_s": first_html_s,
+        "total_s": total_s,
+    }
 
+
+def _log_fragment_timing(page_index, result, finish_reason, timing):
+    fields = " ".join(f"{key}=" + (
+        "n/a" if value is None else f"{value:.3f}" if isinstance(value, float) else str(value)
+    ) for key, value in timing.items())
     logger.info(
-        "HTR_HTML_TIMING request_id=%s fragment=%d finish=%s prompt_tokens=%s "
-        "generated_tokens=%s preemptions=%s queue_s=%s prefill_s=%s "
-        "decode_s=%s engine_ttft_s=%s first_html_s=%s total_s=%s",
-        getattr(result, "request_id", "n/a"), page_index, finish_reason,
-        len(prompt_tokens) if prompt_tokens is not None else "n/a",
-        getattr(stats, "num_generation_tokens", "n/a"),
-        getattr(stats, "num_preemptions", "n/a"),
-        seconds(duration("queued_ts", "scheduled_ts")),
-        seconds(duration("scheduled_ts", "first_token_ts")),
-        seconds(duration("first_token_ts", "last_token_ts")),
-        seconds(getattr(stats, "first_token_latency", 0) or None),
-        seconds(first_html_s), seconds(total_s),
+        "HTR_HTML_TIMING request_id=%s fragment=%d finish=%s %s",
+        getattr(result, "request_id", "n/a"), page_index, finish_reason, fields,
     )
 
 
-async def stream_html_fragments(metadata, pages, outputs):
+async def stream_html_fragments(metadata, pages, outputs, *, diagnostics=False):
     """Multiplex one delta iterator per crop as independently ordered NDJSON."""
     def encode(event):
         return (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
@@ -72,8 +76,15 @@ async def stream_html_fragments(metadata, pages, outputs):
                         finish_reason = output.finish_reason
             if finish_reason is None:
                 raise RuntimeError("vLLM returned no final HTML status")
-            _log_fragment_timing(page_index, result, finish_reason, first_html_s, perf_counter() - started)
-            await queue.put({"type": "done", "pageIndex": page_index, "finishReason": finish_reason})
+            timing = _fragment_timing(result, first_html_s, perf_counter() - started)
+            _log_fragment_timing(page_index, result, finish_reason, timing)
+            done = {"type": "done", "pageIndex": page_index, "finishReason": finish_reason}
+            if diagnostics:
+                spec = getattr(output, "spec_decode_metrics", None)
+                done["timing"] = timing
+                if spec is not None:
+                    done["speculative_decoding"] = spec.to_dict()
+            await queue.put(done)
         except Exception:
             logger.exception("HTML generation failed for page %d", page_index)
             await queue.put({"type": "error", "pageIndex": page_index, "message": "HTML generation failed"})
