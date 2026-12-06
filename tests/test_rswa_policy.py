@@ -2,6 +2,7 @@
 
 import json
 import pickle
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -149,9 +150,19 @@ def test_pbd_export_is_post_only_and_leaves_native_autoload(rswa_policy, export,
 
 def test_pbd_vision_flags_keep_decoder_and_draft_on_triton(rswa_policy):
     policy = SimpleNamespace(is_pbd=True)
+    # PBD defaults to FLASH_ATTN + decoder CUDA graphs (FULL_DECODE_ONLY).
+    default_options = rswa_policy.engine_options(policy, {})
+    assert default_options["enforce_eager"] is False
+    assert default_options["mm_encoder_attn_backend"] == "FLASH_ATTN"
+    assert default_options["compilation_config"] == {
+        "mode": 0,
+        "cudagraph_mode": "FULL_DECODE_ONLY",
+        "compile_mm_encoder": False,
+        "cudagraph_mm_encoder": False,
+    }
     flash = {"mm_encoder_attn_backend": "FLASH_ATTN"}
     options = rswa_policy.engine_options(policy, flash)
-    assert options["enforce_eager"] is True
+    assert options["enforce_eager"] is False
     assert options["mm_encoder_attn_backend"] == "FLASH_ATTN"
     options = rswa_policy.engine_options(policy, flash | {"vision_cuda_graph": True}, mtp_tokens=3)
     assert options["enforce_eager"] is False
@@ -164,7 +175,7 @@ def test_pbd_vision_flags_keep_decoder_and_draft_on_triton(rswa_policy):
     assert options["speculative_config"]["attention_backend"] == "TRITON_ATTN"
 
     with pytest.raises(ValueError, match="FLASH_ATTN"):
-        rswa_policy.engine_options(policy, {"vision_cuda_graph": True})
+        rswa_policy.engine_options(policy, {"mm_encoder_attn_backend": "TORCH_SDPA", "vision_cuda_graph": True})
     with pytest.raises(ValueError, match="only supported on PBD"):
         rswa_policy.engine_options(SimpleNamespace(is_pbd=False), flash | {"vision_cuda_graph": True})
     with pytest.raises(ValueError, match="compilation_config"):
@@ -173,18 +184,26 @@ def test_pbd_vision_flags_keep_decoder_and_draft_on_triton(rswa_policy):
         }})
 
 
-def test_attests_effective_vision_only_graph(rswa_policy):
+def test_attests_effective_pbd_decoder_and_vision_graphs(rswa_policy):
     config = SimpleNamespace(
         model_config=SimpleNamespace(enforce_eager=False, multimodal_config=SimpleNamespace(
             mm_encoder_attn_backend=SimpleNamespace(name="FLASH_ATTN"), mm_processor_cache_gb=0,
             get_limit_per_prompt=lambda modality: 0 if modality == "video" else 1,
         )),
         compilation_config=SimpleNamespace(
-            mode=0, cudagraph_mode=SimpleNamespace(name="NONE"), compile_mm_encoder=False,
-            cudagraph_mm_encoder=True,
+            mode=0, cudagraph_mode=SimpleNamespace(name="FULL_DECODE_ONLY"), compile_mm_encoder=False,
+            cudagraph_mm_encoder=False,
         ),
     )
     attest = rswa_policy.assert_vision_config
+    assert attest(config, is_pbd=True, expected_graph=False) == ("FLASH_ATTN", False)
+
+    config.compilation_config.cudagraph_mode.name = "FULL"
+    with pytest.raises(RuntimeError, match="FULL_DECODE_ONLY"):
+        attest(config, is_pbd=True, expected_graph=False)
+
+    config.compilation_config.cudagraph_mode.name = "NONE"
+    config.compilation_config.cudagraph_mm_encoder = True
     assert attest(config, is_pbd=True, expected_graph=True) == ("FLASH_ATTN", True)
     config.model_config.enforce_eager = True
     with pytest.raises(RuntimeError, match="image-only"):
@@ -198,23 +217,153 @@ def test_attests_effective_vision_only_graph(rswa_policy):
         attest(config, is_pbd=True, expected_graph=True)
 
 
-def test_vision_fork_patch_checks_hash_and_is_idempotent(rswa_policy, monkeypatch, tmp_path):
+def test_pbd_runtime_checks_native_capabilities(monkeypatch):
+    from types import ModuleType
     from inference import pbd_runtime
 
-    source = b"prefix\n" + pbd_runtime.VISION_EAGER_GUARD + b"suffix\n"
-    patched = source.replace(pbd_runtime.VISION_EAGER_GUARD, pbd_runtime.VISION_ONLY_GUARD)
-    target = tmp_path / pbd_runtime.VISION_CONFIG_PATH
-    target.parent.mkdir(parents=True)
-    target.write_bytes(source)
-    monkeypatch.setattr(pbd_runtime, "VISION_CONFIG_ORIGINAL", pbd_runtime.digest(source))
-    monkeypatch.setattr(pbd_runtime, "VISION_CONFIG_PATCHED", pbd_runtime.digest(patched))
+    spec_mod = ModuleType("vllm.v1.worker.gpu.spec_decode.speculator")
+    class Draft:
+        def _sync_rswa_prefix_lens(self): pass
+    spec_mod.DraftModelSpeculator = Draft
 
-    with pytest.raises(RuntimeError, match="--apply-vision-graph"):
-        pbd_runtime.verify_vision_graph_patch(tmp_path)
-    pbd_runtime.verify_vision_graph_patch(tmp_path, apply=True)
-    pbd_runtime.verify_vision_graph_patch(tmp_path, apply=True)
-    assert target.read_bytes() == patched
-    target.write_bytes(b"unknown")
-    with pytest.raises(RuntimeError, match="Unexpected source hash"):
-        pbd_runtime.verify_vision_graph_patch(tmp_path, apply=True)
-    assert target.read_bytes() == b"unknown"
+    ar_mod = ModuleType("vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator")
+    class ARSpec(Draft): pass
+    ar_mod.TargetDependentARSpeculator = ARSpec
+
+    cfg_mod = ModuleType("vllm.model_executor.models.config")
+    cfg_mod._attach_vision_pruning_and_sparse = lambda *a, **kw: None
+    cfg_mod.PBDQwen35ForConditionalGenerationConfig = object
+
+    pbd_mod = ModuleType("vllm.model_executor.models.qwen3_5_pbd")
+    pbd_mod.PBDQwen35ForConditionalGeneration = object
+    pbd_mod.PBDQwen35MTP = object
+
+    sparse_mod = ModuleType("vllm.model_executor.models.qwen3_5_vit_sparse")
+    sparse_mod.load_vision_pruning_dict = lambda *a, **kw: None
+    sparse_mod.load_vit_sparse_dict = lambda *a, **kw: None
+
+    clib_mod = ModuleType("vllm._C_stable_libtorch")
+
+    for name, mod in {
+        "vllm._C_stable_libtorch": clib_mod,
+        "vllm.model_executor.models.config": cfg_mod,
+        "vllm.model_executor.models.qwen3_5_pbd": pbd_mod,
+        "vllm.model_executor.models.qwen3_5_vit_sparse": sparse_mod,
+        "vllm.v1.worker.gpu.spec_decode.speculator": spec_mod,
+        "vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator": ar_mod,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.setattr(pbd_runtime, "fork_checkout", lambda: Path("/tmp/mock-vllm"))
+
+    assert pbd_runtime.verify_pbd_runtime(multi_step=True, vision_graph=True) == Path("/tmp/mock-vllm")
+    delattr(Draft, "_sync_rswa_prefix_lens")
+    with pytest.raises(RuntimeError, match="_sync_rswa_prefix_lens"):
+        pbd_runtime.verify_pbd_runtime(multi_step=True)
+
+
+def test_pbd_engine_applies_optimal_env_defaults(rswa_policy, monkeypatch, export):
+    from types import ModuleType
+    from inference import engine as engine_mod, pbd_runtime
+
+    directory, _, _ = export
+    write_export(*export)
+    (directory / "pbd_config.json").write_text(json.dumps({
+        "pbd_enabled": True, "head_type": "parallel_pbd", "pbd_num_slots": 5,
+        "pbd_box_position": "post", "rswa_window": 512,
+    }))
+    (directory / "box_head_state.pt").touch()
+    (directory / "mtp_weights.safetensors").touch()
+    (directory / "vit_sparse.json").write_text(json.dumps({"mode": "none", "halo_skip_enabled": True}))
+
+    for var in ("VLLM_MM_WORKERS", "PBD_COALESCE_STEPS", "QWEN35_VIT_SPARSE_JSON"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(pbd_runtime, "verify_pbd_runtime", lambda **kw: directory)
+
+    captured = {}
+    class FakeConfig:
+        class model_config:
+            class multimodal_config:
+                mm_encoder_attn_backend = "FLASH_ATTN"
+                mm_processor_cache_gb = 0
+                @staticmethod
+                def get_limit_per_prompt(m): return 0 if m == "video" else 1
+            architectures = ["PBDQwen35ForConditionalGeneration"]
+            rswa_window = 512
+            enforce_eager = False
+            class hf_text_config:
+                mtp_num_hidden_layers = 1
+            class hf_config:
+                pbd_enabled = True
+                pbd_box_position = "post"
+                pbd_force_close_tag = True
+            dtype = "torch.bfloat16"
+            quantization = None
+        class attention_config:
+            backend = "TRITON_ATTN"
+        class speculative_config:
+            method = "mtp"
+            num_speculative_tokens = 3
+            attention_backend = "TRITON_ATTN"
+            parallel_drafting = False
+            @staticmethod
+            def use_multi_module_mtp(): return False
+            @staticmethod
+            def uses_dynamic_speculative_decoding(): return False
+            enable_adaptive_verification = False
+            class draft_model_config:
+                architectures = ["PBDQwen35MTP"]
+                rswa_window = 512
+                class hf_config:
+                    pbd_enabled = True
+                    pbd_box_position = "post"
+                    pbd_force_close_tag = True
+                dtype = "torch.bfloat16"
+                quantization = None
+        class compilation_config:
+            mode = 0
+            cudagraph_mode = "FULL_DECODE_ONLY"
+            compile_mm_encoder = False
+            cudagraph_mm_encoder = False
+        class parallel_config:
+            tensor_parallel_size = pipeline_parallel_size = data_parallel_size = 1
+            prefill_context_parallel_size = decode_context_parallel_size = 1
+            distributed_executor_backend = "mp"
+        class scheduler_config:
+            async_scheduling = False
+        class cache_config:
+            enable_prefix_caching = False
+            cache_dtype = "auto"
+            mamba_ssm_cache_dtype = "float32"
+
+    arg_utils = ModuleType("vllm.engine.arg_utils")
+    class FakeArgs:
+        def __init__(self, **kw):
+            captured["args"] = kw
+            self.enable_log_requests = False
+            self.disable_log_stats = False
+        def create_engine_config(self): return FakeConfig
+    arg_utils.AsyncEngineArgs = FakeArgs
+
+    async_mod = ModuleType("vllm.engine.async_llm_engine")
+    class FakeEngine:
+        @staticmethod
+        def from_vllm_config(*a, **kw): return object()
+    async_mod.AsyncLLMEngine = FakeEngine
+
+    ray_metrics = ModuleType("vllm.v1.metrics.ray_wrappers")
+    ray_metrics.RayPrometheusStatLogger = object
+
+    monkeypatch.setitem(sys.modules, "vllm.engine.arg_utils", arg_utils)
+    monkeypatch.setitem(sys.modules, "vllm.engine.async_llm_engine", async_mod)
+    monkeypatch.setitem(sys.modules, "vllm.v1.metrics.ray_wrappers", ray_metrics)
+
+    htr = engine_mod.HTREngine("test", model=str(directory), mtp_tokens=3, require_rswa=True)
+    assert htr.vision_backend == "FLASH_ATTN"
+    assert captured["args"]["mm_encoder_attn_backend"] == "FLASH_ATTN"
+    assert captured["args"]["enforce_eager"] is False
+    assert captured["args"]["compilation_config"]["cudagraph_mode"] == "FULL_DECODE_ONLY"
+    assert engine_mod.os.environ["VLLM_MM_WORKERS"] == "8"
+    assert engine_mod.os.environ["PBD_COALESCE_STEPS"] == "6"
+    assert json.loads(engine_mod.os.environ["QWEN35_VIT_SPARSE_JSON"]) == {
+        "mode": "none", "halo_skip_enabled": False,
+    }

@@ -15,7 +15,7 @@ def preprocessing(monkeypatch):
 
 @pytest.mark.parametrize(("version", "step", "limit"), [
     ("qwen25", 28, 1280),
-    ("qwen35", 32, 2000),
+    ("qwen35", 32, 3072),
 ])
 def test_default_resize_and_coordinate_ratios(preprocessing, version, step, limit):
     original = Image.new("RGB", (1000, 3000))
@@ -33,15 +33,17 @@ def test_get_inputs_preserves_budget_per_crop(preprocessing):
             return "prompt"
 
     image = BytesIO()
-    Image.new("RGB", (320, 160)).save(image, format="PNG")
+    Image.new("RGB", (320, 160), color=(212, 180, 120)).save(image, format="PNG")
     results = list(preprocessing.get_inputs(
         image.getvalue(), Tokenizer(), "prompt", "system", "qwen35",
         patch_size=64, max_patches=4,
     ))
     assert [offset for _, _, offset in results] == [0, 155]
     for inputs, _, _ in results:
-        width, height = inputs["multi_modal_data"]["image"][0].size
-        assert (width, height) == (128, 64)
+        crop = inputs["multi_modal_data"]["image"][0]
+        assert crop.size == (128, 64)
+        # No lossy JPEG encode/decode round-trip in get_inputs.
+        assert crop.getpixel((0, 0)) == (212, 180, 120)
 
 
 def test_resize_never_produces_empty_dimensions(preprocessing):

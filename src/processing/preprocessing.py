@@ -90,25 +90,29 @@ def cut_image(image):
         offsets = [0]
     return images, offsets
 
-def prepare_image(image, qwen_version="qwen25", *, patch_size=None, max_patches=None):
-
+def _iter_resized_crops(image, qwen_version="qwen25", *, patch_size=None, max_patches=None):
     image = image.convert('RGB')
-    images,offsets = cut_image(image)
-    for image, offset in zip(images,offsets):
-        # image = Image.fromarray(image)
-        image, ratios = reshape_image(image, qwen_version, patch_size=patch_size, max_patches=max_patches)
+    images, offsets = cut_image(image)
+    for crop, offset in zip(images, offsets):
+        resized, ratios = reshape_image(crop, qwen_version, patch_size=patch_size, max_patches=max_patches)
+        yield resized, ratios, offset
+
+
+def prepare_image(image, qwen_version="qwen25", *, patch_size=None, max_patches=None):
+    for crop, ratios, offset in _iter_resized_crops(
+        image, qwen_version, patch_size=patch_size, max_patches=max_patches,
+    ):
         buffered = BytesIO()
-        image.save(buffered, format="JPEG")
+        crop.save(buffered, format="JPEG")
         img_str = base64.b64encode(buffered.getvalue()).decode('utf-8')
         yield img_str, ratios, offset
 
 
 def get_inputs(image, tokenizer, PROMPT, SYSTEM, qwen_version="qwen25", *,
                enable_thinking=False, patch_size=None, max_patches=None):
-    # image = Image.open(BytesIO(base64.b64decode(image)))
     image = Image.open(BytesIO(image))
     settings = image_settings(qwen_version, patch_size=patch_size, max_patches=max_patches)
-    for image_str, ratios, offset in prepare_image(image, qwen_version, **settings):
+    for crop, ratios, offset in _iter_resized_crops(image, qwen_version, **settings):
         messages = [
             {
                 "role": "system",
@@ -121,15 +125,15 @@ def get_inputs(image, tokenizer, PROMPT, SYSTEM, qwen_version="qwen25", *,
                 "content": [
                     {
                         "type": "image",
-                        "image": f"data:image/jpeg;base64,{image_str}",
+                        "image": crop,
                     },
                     {"type": "text", "text": PROMPT},
                 ],
             }
         ]
-        # The crop is already resized; do not realign it to a second patch grid.
-        with Image.open(BytesIO(base64.b64decode(image_str))) as crop:
-            image_inputs = [crop.convert("RGB")]
+        # Pass the resized lossless RGB PIL crop directly (no JPEG round-trip that
+        # burns CPU and blurs ink pixels before pre_prune mask computation).
+        image_inputs = [crop]
         # Appliquer le chat template
         template_options = {"enable_thinking": enable_thinking} if qwen_version == "qwen35" else {}
         text_prompt = tokenizer.apply_chat_template(

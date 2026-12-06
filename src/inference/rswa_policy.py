@@ -127,7 +127,8 @@ def engine_options(policy, kwargs, *, mtp_tokens=1):
     vision_graph = kwargs.pop("vision_cuda_graph", False)
     if type(vision_graph) is not bool or (vision_graph and not policy.is_pbd):
         raise ValueError("vision_cuda_graph must be a boolean and is only supported on PBD")
-    vision_backend = kwargs.get("mm_encoder_attn_backend", "TORCH_SDPA")
+    default_vision_backend = "FLASH_ATTN" if policy.is_pbd else "TORCH_SDPA"
+    vision_backend = kwargs.get("mm_encoder_attn_backend", default_vision_backend)
     if vision_backend != "TORCH_SDPA" and not (policy.is_pbd and vision_backend == "FLASH_ATTN"):
         raise ValueError("RSWA mm_encoder_attn_backend must be TORCH_SDPA or FLASH_ATTN (PBD only)")
     if vision_graph and vision_backend != "FLASH_ATTN":
@@ -139,7 +140,7 @@ def engine_options(policy, kwargs, *, mtp_tokens=1):
         } if mtp_tokens else None,
         "enable_prefix_caching": False,
         "async_scheduling": False,
-        "enforce_eager": not vision_graph,
+        "enforce_eager": not policy.is_pbd,
         "mm_encoder_attn_backend": vision_backend,
         "mm_processor_cache_gb": 0,
         "dtype": "bfloat16",
@@ -156,17 +157,25 @@ def engine_options(policy, kwargs, *, mtp_tokens=1):
     }
     if "hf_overrides" in kwargs:
         raise ValueError("RSWA reserves hf_overrides")
-    if vision_graph:
-        options["compilation_config"] = {
-            "mode": 0,  # CompilationMode.NONE
-            "cudagraph_mode": "NONE",  # No decoder (target or draft) CUDA graphs.
-            "compile_mm_encoder": False,
-            "cudagraph_mm_encoder": True,
-            "encoder_cudagraph_token_budgets": [2048, 4096, 8192],
-            "encoder_cudagraph_max_vision_items_per_batch": 8,
-        }
+    if policy.is_pbd:
         limits = kwargs.pop("limit_mm_per_prompt", {"image": 1})
         options["limit_mm_per_prompt"] = {**limits, "video": 0}
+        if vision_graph:
+            options["compilation_config"] = {
+                "mode": 0,  # CompilationMode.NONE
+                "cudagraph_mode": "NONE",
+                "compile_mm_encoder": False,
+                "cudagraph_mm_encoder": True,
+                "encoder_cudagraph_token_budgets": [2048, 4096, 8192],
+                "encoder_cudagraph_max_vision_items_per_batch": 8,
+            }
+        else:
+            options["compilation_config"] = {
+                "mode": 0,  # CompilationMode.NONE
+                "cudagraph_mode": "FULL_DECODE_ONLY",
+                "compile_mm_encoder": False,
+                "cudagraph_mm_encoder": False,
+            }
     for key, value in options.items():
         if key in kwargs and kwargs[key] != value:
             raise ValueError(f"RSWA requires {key}={value!r}, got {kwargs[key]!r}")
@@ -186,18 +195,27 @@ def assert_vision_config(config, *, is_pbd, expected_graph=None):
         raise RuntimeError("RSWA requires a supported vision backend and no multimodal processor cache")
     comp = config.compilation_config
     graph = comp.cudagraph_mm_encoder
+    mode_name = getattr(comp.mode, "name", comp.mode)
+    cg_name = getattr(comp.cudagraph_mode, "name", comp.cudagraph_mode)
     if expected_graph is not None and graph is not expected_graph:
         raise RuntimeError("Effective vision CUDA graph setting differs from the requested setting")
     if graph:
         if (
             not is_pbd or backend != "FLASH_ATTN" or model.enforce_eager
-            or getattr(comp.mode, "name", comp.mode) not in (0, "NONE")
-            or getattr(comp.cudagraph_mode, "name", comp.cudagraph_mode) != "NONE"
+            or mode_name not in (0, "NONE")
+            or cg_name != "NONE"
             or comp.compile_mm_encoder or mm.get_limit_per_prompt("video") != 0
         ):
             raise RuntimeError("RSWA requires PBD image-only CUDA graphs without torch.compile or decoder graphs")
+    elif is_pbd:
+        if not model.enforce_eager and (
+            mode_name not in (0, "NONE")
+            or cg_name != "FULL_DECODE_ONLY"
+            or comp.compile_mm_encoder
+        ):
+            raise RuntimeError("PBD CUDA graphs require CompilationMode.NONE and CUDAGraphMode.FULL_DECODE_ONLY")
     elif not model.enforce_eager:
-        raise RuntimeError("RSWA requires eager execution unless vision-only CUDA graphs are enabled")
+        raise RuntimeError("RSWA requires eager execution unless PBD decoder/vision CUDA graphs are enabled")
     return backend, graph
 
 

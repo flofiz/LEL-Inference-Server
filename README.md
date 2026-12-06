@@ -7,7 +7,7 @@ Serveur d'inférence HTR (Handwritten Text Recognition) basé sur **Ray Serve**,
 comparaison avec le serveur d'origine, modifications dans vLLM, paramètres, API, tests et procédure de retour arrière.
 
 **Branche `pbd` :** suivre le [déploiement du fork vLLM PBD post](docs/pbd-deployment.md).
-Le checkpoint `Qwen3.5-4B-25112026-sft-html-rswa-pbd-w512` est configuré en MTP3.
+Le checkpoint par défaut (`Qwen3.5-2B-05122026-sft-html-rswa-w512-v3072-preprune-t25d1-pbd-distill27b`, BF16 distillé `27B->2B`, `pre_prune` 3K, `FLASH_ATTN`, CUDA Graphs `FULL_DECODE_ONLY`, `PBD_COALESCE_STEPS=6`) est configuré avec MTP3 (`K=1` optionnel pour une stabilité maximale).
 Les commandes d'installation et de patch de la roue stock plus bas concernent
 le chemin RSWA autorégressif historique, pas PBD.
 
@@ -453,7 +453,7 @@ si l'objectif est la vitesse de transcription complète.
 
 ## Modèle
 
-- **Checkpoint PBD par défaut** : `/home/fizainef/Weights/Qwen3.5-4B-25112026-sft-html-rswa-pbd-w512`
+- **Checkpoint PBD par défaut** : `/home/fizainef/Weights/Qwen3.5-2B-05122026-sft-html-rswa-w512-v3072-preprune-t25d1-pbd-distill27b` (`Paradoxis/Qwen3.5-2B-05122026-sft-html-rswa-w512-v3072-preprune-t25d1-pbd-distill27b`, téléchargeable via `.venv/bin/python scripts/download_weights.py`)
 - **Sorties disponibles** : TSV converti en polygones ou HTML par fragment.
 
 ### Ancien checkpoint Qwen2.5 (historique)
@@ -474,13 +474,16 @@ si l'objectif est la vitesse de transcription complète.
 
 | Paramètre | Valeur |
 |-----------|--------|
-| `max_num_seqs` | 90 |
+| `max_num_seqs` | 256 |
 | `max_model_len` | 24576 |
 | `max_num_batched_tokens` | 16384 |
 | `dtype` | bfloat16 |
-| `gpu_memory_utilization` | 0.95 |
+| `gpu_memory_utilization` | 0.90 |
 | `enable_chunked_prefill` | True |
-| `limit_mm_per_prompt` | `{"image": 1}` |
+| `limit_mm_per_prompt` | `{"image": 1, "video": 0}` |
+| `mm_encoder_attn_backend` | `"FLASH_ATTN"` |
+| `mm_processor_cache_gb` | `0` |
+| `max_patches` | `3072` |
 
 ---
 

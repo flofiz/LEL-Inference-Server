@@ -1,19 +1,20 @@
 [engine]
-model = "/home/fizainef/Weights/Qwen3.5-4B-25112026-sft-html-rswa-pbd-w512"
-max_num_seqs = 90
+model = "/home/fizainef/Weights/Qwen3.5-2B-05122026-sft-html-rswa-w512-v3072-preprune-t25d1-pbd-distill27b"
+max_num_seqs = 256
 max_model_len = 24576
 max_num_batched_tokens = 16384
 dtype = "bfloat16"
-gpu_memory_utilization = 0.95
+gpu_memory_utilization = 0.90
 enable_chunked_prefill = true
-limit_mm_per_prompt = { image = 1 }
+limit_mm_per_prompt = { image = 1, video = 0 }
 require_rswa = true
+# K=3: max throughput (236.1 ppm @ c=256, ~46.1 GiB peak VRAM); K=1: zero-loop stability (403/403 stop, 209.5 ppm @ c=256).
 mtp_tokens = 3
 enable_thinking = false
-# Experimental PBD vision acceleration; enable locally after A/B validation.
-mm_encoder_attn_backend = "TORCH_SDPA"
+mm_encoder_attn_backend = "FLASH_ATTN"
+mm_processor_cache_gb = 0
 vision_cuda_graph = false
 
 [preprocessing]
 patch_size = 32
-max_patches = 2000
+max_patches = 3072

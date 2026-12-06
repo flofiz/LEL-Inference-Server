@@ -1,6 +1,6 @@
 """Resize settings; defaults also cover direct callers outside Ray Serve."""
 
-DEFAULTS = {"qwen25": (28, 1280), "qwen35": (32, 2000)}
+DEFAULTS = {"qwen25": (28, 1280), "qwen35": (32, 3072)}
 
 
 def image_settings(qwen_version, *, patch_size=None, max_patches=None):

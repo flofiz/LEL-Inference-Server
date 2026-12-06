@@ -110,13 +110,21 @@ class HTREngine:
         self.tsv_prompt = QWEN35_PBD_USER if self.is_pbd else PROMPT
         self.mtp_tokens = mtp_tokens
         self.vision_graph = kwargs.get("vision_cuda_graph", False)
-        self.vision_backend = kwargs.get("mm_encoder_attn_backend", "TORCH_SDPA")
+        default_vision_backend = "FLASH_ATTN" if self.is_pbd else "TORCH_SDPA"
+        self.vision_backend = kwargs.get("mm_encoder_attn_backend", default_vision_backend)
         if self.rswa_policy is not None:
             kwargs = engine_options(self.rswa_policy, kwargs, mtp_tokens=mtp_tokens)
             os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
             if self.is_pbd:
                 from inference.pbd_runtime import verify_pbd_runtime
 
+                os.environ.setdefault("VLLM_MM_WORKERS", "8")
+                os.environ.setdefault("PBD_COALESCE_STEPS", "6")
+                # Keep CPU pre_prune active while disabling Halo-Skip (-0.4% speed vs +1.0% CER + 2 loops).
+                os.environ.setdefault(
+                    "QWEN35_VIT_SPARSE_JSON",
+                    '{"mode":"none","halo_skip_enabled":false}',
+                )
                 if mtp_tokens and not (Path(kwargs["model"]) / "mtp_weights.safetensors").is_file():
                     raise ValueError("PBD with MTP requires mtp_weights.safetensors")
                 verify_pbd_runtime(multi_step=mtp_tokens > 1, vision_graph=self.vision_graph)

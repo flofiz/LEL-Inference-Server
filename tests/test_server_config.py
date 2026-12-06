@@ -15,15 +15,18 @@ def test_server_toml_defaults_and_local_overrides(config, tmp_path):
     root, load = config
     (tmp_path / "server.toml").write_bytes((root / "server.toml").read_bytes())
     defaults = load(tmp_path, {})
-    assert defaults["model"].endswith("/Qwen3.5-4B-25112026-sft-html-rswa-pbd-w512")
+    assert defaults["model"].endswith("/Qwen3.5-2B-05122026-sft-html-rswa-w512-v3072-preprune-t25d1-pbd-distill27b")
     assert defaults["mtp_tokens"] == 3 and defaults["require_rswa"] is True
+    assert defaults["max_num_seqs"] == 256
     assert defaults["max_model_len"] == 24576
-    assert (defaults["patch_size"], defaults["max_patches"]) == (32, 2000)
+    assert defaults["mm_encoder_attn_backend"] == "FLASH_ATTN"
+    assert defaults["mm_processor_cache_gb"] == 0
+    assert (defaults["patch_size"], defaults["max_patches"]) == (32, 3072)
 
     (tmp_path / "server.local.toml").write_text('[engine]\nmodel = "/new/model"\nmtp_tokens = 1\n')
     local = load(tmp_path, {})
     assert local["model"] == "/new/model" and local["mtp_tokens"] == 1
-    assert local["limit_mm_per_prompt"] == {"image": 1}
+    assert local["limit_mm_per_prompt"] == {"image": 1, "video": 0}
     env = load(tmp_path, {"HTR_MODEL_PATH": "/systemd/override", "HTR_MTP_TOKENS": "3"})
     assert env["model"] == "/systemd/override" and env["mtp_tokens"] == 3
 
@@ -32,7 +35,7 @@ def test_server_toml_defaults_and_local_overrides(config, tmp_path):
 
 
 @pytest.mark.parametrize(("key", "value", "expected"), [
-    ("patch_size", 64, (64, 2000)),
+    ("patch_size", 64, (64, 3072)),
     ("max_patches", 800, (32, 800)),
 ])
 def test_preprocessing_only_override(config, tmp_path, key, value, expected):

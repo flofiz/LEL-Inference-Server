@@ -4,7 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 python_bin="$PWD/.venv/bin/python"
 fork="${VLLM_PBD_DIR:-$PWD/../vllm-pbd}"
-revision=ffe16470d144997cf25e6734c37e253990d8692a
+branch=feat/qwen35-vit-sparse
+revision=babf83da392f9206592fa7a295a82ac667005af5
 wheel_name=vllm-0.34.0-cp38-abi3-manylinux_2_28_x86_64.whl
 wheel_hash=79ca4b3cd74aec08c4bf476bdf0cb15735b605ae5368526a2faae1e30f044ca2
 wheel_dir="${XDG_CACHE_HOME:-$HOME/.cache}/lel-vllm-pbd"
@@ -15,12 +16,17 @@ if [[ "$(uname -s)-$(uname -m)" != Linux-x86_64 || ! -x "$python_bin" ]]; then
     exit 1
 fi
 if [[ ! -e "$fork" ]]; then
-    git clone --branch feat/qwen35-pbd-rswa --single-branch https://github.com/flofiz/vllm.git "$fork"
+    git clone --branch "$branch" --single-branch https://github.com/flofiz/vllm.git "$fork"
     git -C "$fork" checkout --detach "$revision"
 fi
 if [[ "$(git -C "$fork" rev-parse HEAD)" != "$revision" ]]; then
-    echo "Expected $revision in $fork. Use a separate checkout; this script will not change an existing checkout." >&2
-    exit 1
+    if [[ -n "$(git -C "$fork" status --porcelain --untracked-files=no)" ]]; then
+        echo "Existing checkout $fork has local modifications and HEAD != $revision." >&2
+        echo "Run 'git -C \"$fork\" restore .' (e.g. to drop old runtime patches) and retry, or set VLLM_PBD_DIR." >&2
+        exit 1
+    fi
+    git -C "$fork" fetch origin "$branch"
+    git -C "$fork" checkout --detach "$revision"
 fi
 mkdir -p "$wheel_dir"
 if [[ ! -f "$wheel" ]]; then
@@ -41,4 +47,4 @@ uv pip install --python "$python_bin" 'setuptools>=77.0.3,<81' 'setuptools-scm>=
 # match-runtime build dependency; the checked CUDA torch is already installed.
 VLLM_USE_PRECOMPILED=1 VLLM_VERSION_OVERRIDE=0.34.0+lel.pbd VLLM_PRECOMPILED_WHEEL_LOCATION="$wheel" \
     uv --no-config pip install --python "$python_bin" -e "$fork" --reinstall-package vllm --no-build-isolation --no-deps
-PYTHONPATH="$PWD/src" "$python_bin" -m inference.pbd_runtime --apply-mtp
+PYTHONPATH="$PWD/src" "$python_bin" -m inference.pbd_runtime --check-mtp
