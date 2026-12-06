@@ -1,10 +1,13 @@
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import aclosing
 import json
 import math
 import os
 from pathlib import Path
+import sys
 from typing import AsyncGenerator
 
-from time import sleep
 from fastapi import BackgroundTasks
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
@@ -22,20 +25,22 @@ from processing.html_output import (
 )
 from templates.tasks.HTML import HTML_PBD_PROMPT, HTML_PROMPT
 from templates.tasks.HTR import QWEN35_PBD_USER
-if QWEN_VERSION=="qwen25":
+if QWEN_VERSION == "qwen25":
     from templates.system.HTR import SYSTEM
     from templates.tasks.HTR import PROMPT
-elif QWEN_VERSION=="qwen35":
+elif QWEN_VERSION == "qwen35":
     from templates.system.HTR import QWEN35_SYSTEM as SYSTEM
     from templates.tasks.HTR import QWEN35_USER as PROMPT
 from PIL import Image
 from io import BytesIO
-import base64
-import numpy as np
-import asyncio
 from typing import List, Dict
 
 import logging
+
+_POSTPROCESS_EXECUTOR = ThreadPoolExecutor(
+    max_workers=min(16, max(4, (os.cpu_count() or 4))),
+    thread_name_prefix="htr-postproc",
+)
 
 class _VLLMToRayHandler(logging.Handler):
     """Redirige les logs vllm vers le logger ray.serve."""
@@ -112,12 +117,10 @@ class HTREngine:
         self.vision_graph = kwargs.get("vision_cuda_graph", False)
         default_vision_backend = "FLASH_ATTN" if self.is_pbd else "TORCH_SDPA"
         self.vision_backend = kwargs.get("mm_encoder_attn_backend", default_vision_backend)
+        self._prompt_cache = {}
+        self._special_ids_cache = None
         if self.rswa_policy is not None:
-            kwargs = engine_options(self.rswa_policy, kwargs, mtp_tokens=mtp_tokens)
-            os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
             if self.is_pbd:
-                from inference.pbd_runtime import verify_pbd_runtime
-
                 os.environ.setdefault("VLLM_MM_WORKERS", "8")
                 os.environ.setdefault("PBD_COALESCE_STEPS", "6")
                 # Keep CPU pre_prune active while disabling Halo-Skip (-0.4% speed vs +1.0% CER + 2 loops).
@@ -125,6 +128,16 @@ class HTREngine:
                     "QWEN35_VIT_SPARSE_JSON",
                     '{"mode":"none","halo_skip_enabled":false}',
                 )
+            kwargs = engine_options(self.rswa_policy, kwargs, mtp_tokens=mtp_tokens)
+            os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+            if self.is_pbd:
+                import torch
+                from inference.pbd_runtime import verify_pbd_runtime
+
+                # Match vLLM's internal 1-thread CPU worker budget so parallel _mm_executor calls
+                # never contend on _TORCH_THREADS_LOCK or oversubscribe CPU threads.
+                if torch.get_num_threads() != 1:
+                    torch.set_num_threads(1)
                 if mtp_tokens and not (Path(kwargs["model"]) / "mtp_weights.safetensors").is_file():
                     raise ValueError("PBD with MTP requires mtp_weights.safetensors")
                 verify_pbd_runtime(multi_step=mtp_tokens > 1, vision_graph=self.vision_graph)
@@ -239,39 +252,141 @@ class HTREngine:
     def get_model_info(self):
         return {"model": self.name}
 
+    def _get_special_ids(self):
+        tokenizer = self.engine.get_tokenizer()
+        tok_id = id(tokenizer)
+        cache = getattr(self, "_special_ids_cache", None)
+        if cache is not None and cache[0] == tok_id:
+            return cache[1]
+        special_ids = frozenset(getattr(tokenizer, "all_special_ids", ()))
+        self._special_ids_cache = (tok_id, special_ids)
+        return special_ids
+
+    def _get_cached_prompt_text(self, tokenizer, prompt, *, qwen_version="qwen35"):
+        if tokenizer is None:
+            return None
+        cache = getattr(self, "_prompt_cache", None)
+        if cache is None:
+            cache = {}
+            self._prompt_cache = cache
+        key = (id(tokenizer), prompt, SYSTEM, qwen_version, self.enable_thinking)
+        rendered = cache.get(key)
+        if rendered is None:
+            from processing.preprocessing import render_chat_prompt
+
+            rendered = render_chat_prompt(
+                tokenizer, prompt, SYSTEM,
+                qwen_version=qwen_version, enable_thinking=self.enable_thinking,
+            )
+            if len(cache) >= 32:
+                cache.clear()
+            cache[key] = rendered
+        return rendered
+
+    async def _prepare_inputs_async(self, contents, prompt, *, qwen_version="qwen35"):
+        preprocessing_mod = sys.modules.get("processing.preprocessing")
+        if preprocessing_mod is None:
+            import processing.preprocessing as preprocessing_mod
+
+        tokenizer = self.engine.get_tokenizer()
+        if hasattr(preprocessing_mod, "get_inputs_async"):
+            text_prompt = self._get_cached_prompt_text(tokenizer, prompt, qwen_version=qwen_version)
+            return await preprocessing_mod.get_inputs_async(
+                contents, tokenizer, prompt, SYSTEM,
+                qwen_version=qwen_version, enable_thinking=self.enable_thinking,
+                text_prompt=text_prompt, **self.image_settings,
+            )
+        # Compatible fallback for unit tests that monkeypatch a sync SimpleNamespace(get_inputs=...).
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            None,
+            lambda: list(preprocessing_mod.get_inputs(
+                contents, tokenizer, prompt, SYSTEM,
+                qwen_version=qwen_version, enable_thinking=self.enable_thinking,
+                **self.image_settings,
+            )),
+        )
+
+    async def _render_inputs_for_engine(self, inputs_list):
+        """Pre-render all crops concurrently via vLLM's parallel MM executor when available."""
+        renderer = getattr(self.engine, "renderer", None)
+        model_config = getattr(getattr(self.engine, "vllm_config", None), "model_config", None)
+        if (
+            inputs_list
+            and renderer is not None
+            and hasattr(renderer, "render_cmpl_async")
+            and model_config is not None
+        ):
+            from vllm.renderers.inputs.preprocess import parse_model_prompt
+
+            parsed = [parse_model_prompt(model_config, item) for item in inputs_list]
+            return await renderer.render_cmpl_async(parsed)
+        return inputs_list
+
+    @staticmethod
+    def _postprocess_spans_batch(spans_batch, params, logger):
+        results = []
+        char_logprob = 0.0
+        char_ppl_count = 0.0
+        for spans in spans_batch:
+            line = "".join(piece for piece, _, _ in spans)
+            if "```" in line:
+                continue
+            try:
+                processed = postprocess_line(line, *params)
+            except Exception:
+                logger.exception("Format de ligne inattendu : %s", line)
+                continue
+            line_sum, line_count = score_range(spans)
+            label = processed["label"]
+            start = len(line) - len(line.lstrip())
+            char_sum, char_count = score_range(spans, start, start + len(label))
+            char_logprob += char_sum
+            char_ppl_count += char_count
+            processed["line_perplexity"] = round(math.exp(-line_sum / line_count), 3) if line_count else 0
+            processed["char_perplexity"] = round(math.exp(-char_sum / char_count), 3) if char_count else 0
+            results.append((json.dumps(processed) + "\n").encode("utf-8"))
+        return results, char_logprob, char_ppl_count
+
     async def stream_results(self, results_generator, params) -> AsyncGenerator[bytes, None]:
         lines = ScoredLines()
         file_logprob = char_logprob = 0.0
         file_length = 0
         char_ppl_count = 0.0
-        special_ids = set(self.engine.get_tokenizer().all_special_ids)
-        async for request_output in results_generator:
-            output, = request_output.outputs
-            selected = [
-                (token, probs[token])
-                for token, probs in zip(output.token_ids, output.logprobs or (), strict=True)
-            ]
-            file_logprob += sum(prob.logprob for _, prob in selected)
-            file_length += len(selected)
-            for text, logprob, weight in token_text_spans(output.text, selected, special_ids):
-                for spans in lines.push(text, logprob, weight):
-                    line = "".join(piece for piece, _, _ in spans)
-                    if "```" in line:
-                        continue
-                    try:
-                        processed = postprocess_line(line, *params)
-                    except Exception:
-                        self.logger.exception("Format de ligne inattendu : %s", line)
-                        continue
-                    line_sum, line_count = score_range(spans)
-                    label = processed["label"]
-                    start = len(line) - len(line.lstrip())
-                    char_sum, char_count = score_range(spans, start, start + len(label))
-                    char_logprob += char_sum
-                    char_ppl_count += char_count
-                    processed["line_perplexity"] = round(math.exp(-line_sum / line_count), 3) if line_count else 0
-                    processed["char_perplexity"] = round(math.exp(-char_sum / char_count), 3) if char_count else 0
-                    yield (json.dumps(processed) + "\n").encode("utf-8")
+        special_ids = self._get_special_ids()
+        loop = asyncio.get_running_loop()
+        async with aclosing(results_generator):
+            async for request_output in results_generator:
+                output, = request_output.outputs
+                selected = [
+                    (token, probs[token])
+                    for token, probs in zip(output.token_ids, output.logprobs or (), strict=True)
+                ]
+                file_logprob += sum(prob.logprob for _, prob in selected)
+                file_length += len(selected)
+                spans_batch = [
+                    spans
+                    for text, logprob, weight in token_text_spans(output.text, selected, special_ids)
+                    for spans in lines.push(text, logprob, weight)
+                ]
+                if not spans_batch:
+                    continue
+                if len(spans_batch) >= 4:
+                    encoded_lines, delta_char_lp, delta_char_cnt = await loop.run_in_executor(
+                        _POSTPROCESS_EXECUTOR,
+                        self._postprocess_spans_batch,
+                        spans_batch,
+                        params,
+                        self.logger,
+                    )
+                else:
+                    encoded_lines, delta_char_lp, delta_char_cnt = self._postprocess_spans_batch(
+                        spans_batch, params, self.logger,
+                    )
+                char_logprob += delta_char_lp
+                char_ppl_count += delta_char_cnt
+                for payload in encoded_lines:
+                    yield payload
         metadata = {
             "metrics": {
                 "file_perplexity": file_logprob,
@@ -283,10 +398,11 @@ class HTREngine:
         yield (json.dumps(metadata) + "\n").encode("utf-8")
 
     async def stream_multiple_results(self, generators_infos: List, pages_params: List, metadata: Dict) -> AsyncGenerator[bytes, None]:
-        queue = asyncio.Queue()
+        queue = asyncio.Queue(maxsize=128)
         metadata_json = json.dumps({"metadata": metadata}) + "\n"
         yield metadata_json.encode("utf-8")
         all_metrics = []
+
         async def enqueue_results(generator_info, params):
             async for chunk in self.stream_results(generator_info, params):
                 decoded = json.loads(chunk.decode("utf-8").strip())
@@ -294,25 +410,43 @@ class HTREngine:
                     all_metrics.append(decoded["metrics"])
                 else:
                     await queue.put(chunk)
-        
+
         tasks = [asyncio.create_task(enqueue_results(gen_info, params)) for gen_info, params in zip(generators_infos, pages_params)]
+
         async def mark_done():
-            await asyncio.gather(*tasks)
-            if all_metrics:
-                avg_file_perplexity = math.exp(-np.sum([m["file_perplexity"] for m in all_metrics])/np.sum([m["file_length"] for m in all_metrics])) if np.sum([m["file_length"] for m in all_metrics])>0 else 0
-                avg_char_perplexity = math.exp(-np.sum([m["char_perplexity"] for m in all_metrics])/np.sum([m["char_ppl_count"] for m in all_metrics])) if np.sum([m["char_ppl_count"] for m in all_metrics])>0 else 0
-                final_metrics = {
-                    "file_perplexity": avg_file_perplexity,
-                    "char_perplexity": avg_char_perplexity
-                }
-                await queue.put((json.dumps({"metadata": {"metrics": final_metrics}}) + "\n").encode("utf-8"))
-            await queue.put(None)  # Sentinel value to indicate completion
-        asyncio.create_task(mark_done())
-        while True:
-            chunk = await queue.get()
-            if chunk is None:
-                break
-            yield chunk
+            try:
+                await asyncio.gather(*tasks)
+                if all_metrics:
+                    total_len = sum(m["file_length"] for m in all_metrics)
+                    total_chars = sum(m["char_ppl_count"] for m in all_metrics)
+                    avg_file_perplexity = (
+                        math.exp(-sum(m["file_perplexity"] for m in all_metrics) / total_len)
+                        if total_len > 0 else 0
+                    )
+                    avg_char_perplexity = (
+                        math.exp(-sum(m["char_perplexity"] for m in all_metrics) / total_chars)
+                        if total_chars > 0 else 0
+                    )
+                    final_metrics = {
+                        "file_perplexity": avg_file_perplexity,
+                        "char_perplexity": avg_char_perplexity,
+                    }
+                    await queue.put((json.dumps({"metadata": {"metrics": final_metrics}}) + "\n").encode("utf-8"))
+            finally:
+                await queue.put(None)  # Sentinel value to indicate completion or error cleanup
+
+        done_task = asyncio.create_task(mark_done())
+        try:
+            while True:
+                chunk = await queue.get()
+                if chunk is None:
+                    break
+                yield chunk
+        finally:
+            for task in tasks:
+                task.cancel()
+            done_task.cancel()
+            await asyncio.gather(*tasks, done_task, return_exceptions=True)
 
     async def may_abort_request(self, request_id) -> None:
         await self.engine.abort(request_id)
@@ -337,7 +471,6 @@ class HTREngine:
         return await self.__call__(request = request, image = contents, prompt = "", metadata = metadata, request_dict = request_dict, stream = stream)
 
     async def transcribe_html(self, request: Request, stream: bool = False) -> Response:
-        from processing.preprocessing import get_inputs
         from vllm.sampling_params import RequestOutputKind, SamplingParams
         from vllm.utils import random_uuid
 
@@ -347,11 +480,8 @@ class HTREngine:
 
         contents, metadata = await self._read_image(request)
         preprocess_start = time.perf_counter()
-        tokenizer = self.engine.get_tokenizer()
-        crops = await asyncio.to_thread(lambda: list(get_inputs(
-            contents, tokenizer, self.html_prompt, SYSTEM,
-            qwen_version="qwen35", enable_thinking=self.enable_thinking, **self.image_settings,
-        )))
+        crops = await self._prepare_inputs_async(contents, self.html_prompt, qwen_version="qwen35")
+        rendered_inputs = await self._render_inputs_for_engine([inputs for inputs, _, _ in crops])
         preprocess_ms = (time.perf_counter() - preprocess_start) * 1000
         sampling = SamplingParams(
             temperature=0.0,
@@ -364,8 +494,8 @@ class HTREngine:
         ]
         request_ids = [random_uuid() for _ in crops]
         outputs = [
-            self.engine.generate(inputs, sampling, request_id=request_id)
-            for (inputs, _, _), request_id in zip(crops, request_ids, strict=True)
+            self.engine.generate(rendered, sampling, request_id=request_id)
+            for rendered, request_id in zip(rendered_inputs, request_ids, strict=True)
         ]
         if stream:
             return StreamingResponse(
@@ -381,8 +511,9 @@ class HTREngine:
 
         async def generate_fragment(iterator, page):
             output = None
-            async for result in iterator:
-                output, = result.outputs
+            async with aclosing(iterator):
+                async for result in iterator:
+                    output, = result.outputs
             if output is None:
                 raise RuntimeError("vLLM returned no HTML completion")
             return {
@@ -406,59 +537,46 @@ class HTREngine:
         - stream: whether to stream the results or not.
         - other fields: the sampling parameters (See `SamplingParams` for details).
         """
-        from processing.preprocessing import get_inputs
         from vllm.sampling_params import RequestOutputKind, SamplingParams, StructuredOutputsParams
         from vllm.utils import random_uuid
         
-        # stream = request_dict.pop("stream", False)
-        import time
         t0 = time.time()
         self.logger.info(f"[CALL START] ts={t0:.3f}")
         request_dict["temperature"] = 0.0
         generators_infos = []
         pages_params = []
         requests_ids = []
-        if stream:
-            background_tasks = BackgroundTasks()
         guided_decoding_params = None if self.is_pbd else StructuredOutputsParams(regex=latin1_regex)
         sampling_params = SamplingParams(
             structured_outputs=guided_decoding_params,
             output_kind=RequestOutputKind.DELTA,
             **request_dict,
         )
-        loop = asyncio.get_event_loop()
-        input_list = await loop.run_in_executor(
-            None,
-            lambda: get_inputs(
-                image, self.engine.get_tokenizer(), self.tsv_prompt, SYSTEM,
-                qwen_version=QWEN_VERSION, enable_thinking=self.enable_thinking, **self.image_settings,
-            ),
-        )
-        
-        for inputs, ratio, offset in input_list:
+        crops = await self._prepare_inputs_async(image, self.tsv_prompt, qwen_version=QWEN_VERSION)
+        rendered_inputs = await self._render_inputs_for_engine([inputs for inputs, _, _ in crops])
+
+        for rendered, (_, ratio, offset) in zip(rendered_inputs, crops, strict=True):
             request_id = random_uuid()
             results_generator = self.engine.generate(
-                inputs,
+                rendered,
                 sampling_params,
                 request_id=request_id
             )
             generators_infos.append(results_generator)
             requests_ids.append(request_id)
             pages_params.append((ratio, offset))
-            if stream:
-                # Using background_taks to abort the the request
-                # if the client disconnects.
-                background_tasks.add_task(self.may_abort_request, request_id)
 
         if stream:
             return StreamingResponse(
-                self.stream_multiple_results(generators_infos, pages_params, metadata), background=background_tasks
+                self.stream_multiple_results(generators_infos, pages_params, metadata),
+                media_type="application/x-ndjson",
+                headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache, no-transform"},
             )
         else:
-            async def consume_generator(gen, id, params):
-                # Non-streaming: réutilise stream_results pour centraliser la logique de perplexité
+            async def consume_generator(gen, req_id, params):
+                # Non-streaming: reuses stream_results to centralize perplexity scoring.
                 if await request.is_disconnected():
-                    await self.engine.abort(id)
+                    await self.engine.abort(req_id)
                     return None
                 shapes = []
                 metrics = None
@@ -482,10 +600,10 @@ class HTREngine:
                     all_metrics.append(metrics)
 
             if all_metrics:
-                total_file_length = np.sum([m["file_length"] for m in all_metrics])
-                total_char_ppl_count = np.sum([m["char_ppl_count"] for m in all_metrics])
-                avg_file_perplexity = math.exp(-np.sum([m["file_perplexity"] for m in all_metrics]) / total_file_length) if total_file_length > 0 else 0
-                avg_char_perplexity = math.exp(-np.sum([m["char_perplexity"] for m in all_metrics]) / total_char_ppl_count) if total_char_ppl_count > 0 else 0
+                total_file_length = sum(m["file_length"] for m in all_metrics)
+                total_char_ppl_count = sum(m["char_ppl_count"] for m in all_metrics)
+                avg_file_perplexity = math.exp(-sum(m["file_perplexity"] for m in all_metrics) / total_file_length) if total_file_length > 0 else 0
+                avg_char_perplexity = math.exp(-sum(m["char_perplexity"] for m in all_metrics) / total_char_ppl_count) if total_char_ppl_count > 0 else 0
                 metadata["metrics"] = {"file_perplexity": avg_file_perplexity, "char_perplexity": avg_char_perplexity}
 
             output = add_metadata(all_shapes, metadata)

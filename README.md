@@ -1,15 +1,47 @@
 # LEL-Inference-Server
 
 Serveur d'inférence HTR (Handwritten Text Recognition) basé sur **Ray Serve**,
-**vLLM 0.34.0** et **Qwen3.5-4B RSWA**.
+**vLLM 0.34.0 (`feat/qwen35-vit-sparse`)** et **Qwen3.5-2B Distillé (`27B->2B`) BF16 PBD + RSWA**.
 
-**Documentation complète : [guide de maintenance RSWA, HTML et démo](docs/guide-maintenance-rswa.md)** —
-comparaison avec le serveur d'origine, modifications dans vLLM, paramètres, API, tests et procédure de retour arrière.
+**Documentation complète :**
+- [Déploiement branche `pbd` (référence actuelle)](docs/pbd-deployment.md) — Qwen3.5-2B Distillé (`27B->2B`) BF16, `pre_prune` 3K, `FLASH_ATTN`, CUDA Graphs décodeur (`FULL_DECODE_ONLY`), `PBD_COALESCE_STEPS=6` et **MTP3** (`K=1` optionnel pour zéro boucle).
+- [Guide de maintenance RSWA, HTML et démo](docs/guide-maintenance-rswa.md) — comparaison avec le serveur d'origine, API, tests et procédure de retour arrière vers le chemin AR historique.
 
-**Branche `pbd` :** suivre le [déploiement du fork vLLM PBD post](docs/pbd-deployment.md).
-Le checkpoint par défaut (`Qwen3.5-2B-05122026-sft-html-rswa-w512-v3072-preprune-t25d1-pbd-distill27b`, BF16 distillé `27B->2B`, `pre_prune` 3K, `FLASH_ATTN`, CUDA Graphs `FULL_DECODE_ONLY`, `PBD_COALESCE_STEPS=6`) est configuré avec MTP3 (`K=1` optionnel pour une stabilité maximale).
-Les commandes d'installation et de patch de la roue stock plus bas concernent
-le chemin RSWA autorégressif historique, pas PBD.
+---
+
+## Mise à jour rapide (`pbd` — Qwen3.5-2B Distillé BF16)
+
+Sur le serveur d'inférence (serveur arrêté) :
+
+```bash
+cd /home/fizainef/LeLRay
+sudo systemctl stop lel
+
+git switch pbd
+git pull --ff-only
+
+# Si ../vllm-pbd avait reçu d'anciens patchs locaux (--apply-mtp / --apply-vision-graph) :
+git -C ../vllm-pbd restore .
+
+bash scripts/install_vllm_pbd.sh
+.venv/bin/python scripts/download_weights.py
+
+# Vérification avant redémarrage :
+PYTHONPATH=src .venv/bin/python -m inference.pbd_runtime --check-mtp
+uv run --no-sync --with pytest pytest \
+  tests/test_server_config.py tests/test_rswa_policy.py tests/test_preprocessing.py \
+  tests/test_pbd_tsv.py tests/test_rswa_kernel.py -v
+
+sudo systemctl start lel
+journalctl -u lel -n 100 --no-pager
+```
+
+> **Notes importantes :**
+> - **Ne pas exécuter `uv sync` après `install_vllm_pbd.sh`** (sinon la roue PyPI `vllm` écrase le fork editable). Si besoin de synchroniser les dépendances, le faire **avant** `install_vllm_pbd.sh`.
+> - **Surcharges locales :** vérifier `systemctl cat lel` et `server.local.toml` qu'aucun `HTR_MODEL_PATH` ne pointe encore vers l'ancien checkpoint 4B.
+> - **A40 48 Go (`K=3` vs `K=1`) :** `server.toml` active `mtp_tokens = 3` et `max_num_seqs = 256` (`~46.1 GiB` pic VRAM à `c=256`). Si l'A40 a ECC activé (`46 068 MiB` utilisables) ou si tu préfères `0` boucle garantie (`403/403 stop`), surcharge dans `server.local.toml` avec `mtp_tokens = 1` (et/ou `max_num_seqs = 160`).
+> - **Variables automatiques PBD :** `HTREngine` positionne par défaut (`os.environ.setdefault`) `VLLM_MM_WORKERS=8`, `PBD_COALESCE_STEPS=6` et `QWEN35_VIT_SPARSE_JSON='{"mode":"none","halo_skip_enabled":false}'`.
+> - Les instructions plus bas utilisant `rswa_patch.py` concernent uniquement l'ancien chemin RSWA autorégressif (`feat/rswa`), pas `pbd`.
 
 ---
 
@@ -506,7 +538,7 @@ serve.run(VLLMPredictDeployment.bind(...), blocking=True)
 
 Le déploiement `VLLMPredictDeployment` est configuré avec :
 - `num_gpus=1` (1 GPU par replica)
-- `max_ongoing_requests=128` (plafond Ray par réplica, distinct des `max_num_seqs=90` de vLLM)
+- `max_ongoing_requests=256` (aligné avec `max_num_seqs=256` de vLLM)
 
 ---
 

@@ -154,6 +154,7 @@ def test_pbd_vision_flags_keep_decoder_and_draft_on_triton(rswa_policy):
     default_options = rswa_policy.engine_options(policy, {})
     assert default_options["enforce_eager"] is False
     assert default_options["mm_encoder_attn_backend"] == "FLASH_ATTN"
+    assert default_options["renderer_num_workers"] >= 8
     assert default_options["compilation_config"] == {
         "mode": 0,
         "cudagraph_mode": "FULL_DECODE_ONLY",
@@ -367,3 +368,66 @@ def test_pbd_engine_applies_optimal_env_defaults(rswa_policy, monkeypatch, expor
     assert json.loads(engine_mod.os.environ["QWEN35_VIT_SPARSE_JSON"]) == {
         "mode": "none", "halo_skip_enabled": False,
     }
+
+
+def test_render_inputs_for_engine_uses_parallel_render_cmpl_async(rswa_policy, monkeypatch):
+    import asyncio
+    from types import ModuleType
+    from inference.engine import HTREngine
+
+    preprocess_mod = ModuleType("vllm.renderers.inputs.preprocess")
+    preprocess_mod.parse_model_prompt = lambda cfg, item: ("parsed", cfg.id, item)
+    monkeypatch.setitem(sys.modules, "vllm.renderers.inputs.preprocess", preprocess_mod)
+
+    captured = {}
+
+    class FakeRenderer:
+        async def render_cmpl_async(self, prompts):
+            captured["prompts"] = prompts
+            return [{"type": "multimodal", "idx": i} for i, _ in enumerate(prompts)]
+
+    htr = HTREngine.__new__(HTREngine)
+    htr.engine = SimpleNamespace(
+        renderer=FakeRenderer(),
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(id="qwen35")),
+    )
+    raw = [{"prompt": "p", "multi_modal_data": {"image": ["left"]}},
+           {"prompt": "p", "multi_modal_data": {"image": ["right"]}}]
+    rendered = asyncio.run(htr._render_inputs_for_engine(raw))
+    assert rendered == [{"type": "multimodal", "idx": 0}, {"type": "multimodal", "idx": 1}]
+    assert captured["prompts"] == [("parsed", "qwen35", raw[0]), ("parsed", "qwen35", raw[1])]
+
+
+def test_stream_multiple_results_cancels_tasks_on_early_close(rswa_policy):
+    import asyncio
+    import logging
+    from inference.engine import HTREngine
+
+    htr = HTREngine.__new__(HTREngine)
+    htr.logger = logging.getLogger("test")
+    htr.engine = SimpleNamespace(get_tokenizer=lambda: SimpleNamespace(all_special_ids=[]))
+    closed = []
+
+    async def slow_gen(tag):
+        try:
+            yield SimpleNamespace(outputs=[SimpleNamespace(
+                text="ligne\t1\t2\t3\t4\t0\n",
+                token_ids=[1],
+                logprobs=[{1: SimpleNamespace(decoded_token="ligne\t1\t2\t3\t4\t0\n", logprob=-0.1)}],
+            )])
+            await asyncio.sleep(60)
+        finally:
+            closed.append(tag)
+
+    async def run():
+        stream = htr.stream_multiple_results([slow_gen("left"), slow_gen("right")], [((1, 1), 0), ((1, 1), 500)], {})
+        first = await anext(stream)
+        assert b'"metadata"' in first
+        second = await anext(stream)
+        assert b'"ligne"' in second
+        # Give the sibling task a tick to enter its try/finally sleep before aborting.
+        await asyncio.sleep(0.01)
+        await stream.aclose()
+
+    asyncio.run(run())
+    assert sorted(closed) == ["left", "right"]

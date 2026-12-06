@@ -1,8 +1,11 @@
 
+import logging
 import numpy as np
 from math import hypot, degrees, atan2, radians, cos, sin
 from shapely.geometry import Polygon
 import itertools
+
+logger = logging.getLogger("ray.serve")
 
 def reshape_and_offset_polygon(polygon, ratios, offset, size = None):
     polygon = np.asarray(polygon).reshape(-1,2)
@@ -100,11 +103,11 @@ def polygon_to_limited_bbox(polygon_input, ratios=(1,1), offset=0, max_height=30
     actual_height = height_perp_to_angle
     if max_height is not None and height_perp_to_angle > max_height:
         actual_height = float(max_height)
-        print(f"polygon_to_limited_bbox: Hauteur limitée à {actual_height:.2f} (originale: {height_perp_to_angle:.2f})")
+        logger.debug("polygon_to_limited_bbox: Hauteur limitée à %.2f (originale: %.2f)", actual_height, height_perp_to_angle)
 
     # `width_for_angle` et `actual_height` sont les dimensions finales de l'OBB.
     # `final_angle_int` est l'orientation de `width_for_angle`.
-    print(f"polygon_to_limited_bbox: OBB final - largeur={width_for_angle:.2f}, hauteur={actual_height:.2f}, angle={final_angle_int}")
+    logger.debug("polygon_to_limited_bbox: OBB final - largeur=%.2f, hauteur=%.2f, angle=%d", width_for_angle, actual_height, final_angle_int)
     
     # Calculer les coins de cet OBB final
     obb_final_corners = _calculate_obb_corners(cx, cy, width_for_angle, actual_height, final_angle_int)

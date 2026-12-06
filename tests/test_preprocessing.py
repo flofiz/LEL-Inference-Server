@@ -51,3 +51,40 @@ def test_resize_never_produces_empty_dimensions(preprocessing):
         Image.new("RGB", (1, 1000)), "qwen35", max_patches=4,
     )
     assert image.size == (32, 128)
+
+
+def test_get_inputs_async_parallelizes_double_page_crops(preprocessing, monkeypatch):
+    import asyncio
+    import threading
+
+    class Tokenizer:
+        def __init__(self):
+            self.calls = 0
+
+        def apply_chat_template(self, messages, **options):
+            self.calls += 1
+            assert messages[1]["content"][0]["type"] == "image"
+            return "prompt"
+
+    image = BytesIO()
+    Image.new("RGB", (320, 160), color=(200, 175, 130)).save(image, format="PNG")
+    barrier = threading.Barrier(2, timeout=2.0)
+    real_reshape = preprocessing.reshape_image
+
+    def parallel_reshape(crop, *args, **kwargs):
+        # Blocks unless both halves of the double page run on distinct worker threads.
+        barrier.wait()
+        return real_reshape(crop, *args, **kwargs)
+
+    monkeypatch.setattr(preprocessing, "reshape_image", parallel_reshape)
+    tokenizer = Tokenizer()
+    results = asyncio.run(preprocessing.get_inputs_async(
+        image.getvalue(), tokenizer, "prompt", "system", "qwen35",
+        patch_size=64, max_patches=4,
+    ))
+    assert tokenizer.calls == 1
+    assert [offset for _, _, offset in results] == [0, 155]
+    for inputs, _, _ in results:
+        crop = inputs["multi_modal_data"]["image"][0]
+        assert crop.size == (128, 64)
+        assert crop.getpixel((0, 0)) == (200, 175, 130)

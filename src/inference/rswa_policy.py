@@ -1,6 +1,7 @@
 """Fail-closed contract for the BF16 Qwen3.5 RSWA export."""
 
 import json
+import os
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -158,6 +159,8 @@ def engine_options(policy, kwargs, *, mtp_tokens=1):
     if "hf_overrides" in kwargs:
         raise ValueError("RSWA reserves hf_overrides")
     if policy.is_pbd:
+        mm_workers = max(2, int(os.environ.get("VLLM_MM_WORKERS", "8") or "8"))
+        options["renderer_num_workers"] = mm_workers
         limits = kwargs.pop("limit_mm_per_prompt", {"image": 1})
         options["limit_mm_per_prompt"] = {**limits, "video": 0}
         if vision_graph:

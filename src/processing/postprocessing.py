@@ -1,8 +1,11 @@
 from .PolygonFiltering import _calculate_obb_corners
+import logging
 from math import radians, cos, sin
 import re
 import numpy as np
 from typing import List, Dict
+
+logger = logging.getLogger("ray.serve")
 
 
 def bounding_box_to_polygon(xmin, ymin, xmax, ymax, angle_degrees):
@@ -26,7 +29,6 @@ def bounding_box_to_polygon(xmin, ymin, xmax, ymax, angle_degrees):
     H_aabb = float(ymax - ymin)
     
     angle_rad = radians(float(angle_degrees))
-    angle_rad = radians(float(angle_degrees))
     cos_a = cos(angle_rad)
     sin_a = sin(angle_rad)
     
@@ -42,42 +44,26 @@ def bounding_box_to_polygon(xmin, ymin, xmax, ymax, angle_degrees):
     determinant = abs_c*abs_c - abs_s*abs_s
 
     if abs(determinant) < 1e-9:  # Cas ambigu (angle ~45°, ~135°, etc.)
-        print(f"AVERTISSEMENT: Cas ambigu pour angle ~{angle_degrees} degrés. L'AABB ({W_aabb:.2f}x{H_aabb:.2f}) "
-              f"ne permet pas de déterminer l'OBB unique.")
+        logger.debug("Cas ambigu pour angle ~%s degrés (AABB %.2fx%.2f)", angle_degrees, W_aabb, H_aabb)
         # Solution de repli : reconstruire un carré OBB qui s'inscrit dans l'AABB.
-        # w_obj + h_obj = W_aabb / abs_c (car W_aabb = H_aabb et abs_c = abs_s)
-        # Note: cette approximation est souvent incorrecte si l'OBB original n'était pas un carré.
         if abs_c > 1e-9 :
             sum_dims = W_aabb / abs_c 
-        else: # Si abs_c est aussi proche de zero (angle ~90 pour abs_c), alors abs_s est ~1
-              # ce cas ne devrait pas arriver si determinant est proche de zero, sauf si W_aabb, H_aabb sont aussi zero
-            sum_dims = W_aabb * 1.41421356 # Approximativement W_aabb * sqrt(2)
+        else:
+            sum_dims = W_aabb * 1.41421356
         
         reconstructed_width = sum_dims / 2.0
         reconstructed_height = sum_dims / 2.0
-        print(f"Reconstruction approximative comme un carré OBB: largeur={reconstructed_width:.2f}, hauteur={reconstructed_height:.2f}")
 
     else:
         reconstructed_width = (abs_c * W_aabb - abs_s * H_aabb) / determinant
         reconstructed_height = (abs_c * H_aabb - abs_s * W_aabb) / determinant
 
-    # S'assurer que les dimensions reconstruites sont positives
     if reconstructed_width < 0:
-        # Cela peut arriver si le determinant est négatif et le numérateur positif.
-        # Ex: angle 60 deg, det = -0.5.  (cW-sH) peut être positif.
-        # Dans ce cas, les formules sont correctes, le signe négatif du déterminant s'inverse.
-        # Cependant, pour éviter toute confusion, on prend la valeur absolue,
-        # car les largeurs/hauteurs doivent être positives.
-        # Une analyse plus approfondie pourrait être nécessaire si cela se produit souvent.
-        print(f"Note: largeur reconstruite initialement négative ({reconstructed_width:.2f}), prise en valeur absolue.")
+        logger.debug("Largeur reconstruite négative (%.2f), prise en valeur absolue.", reconstructed_width)
         reconstructed_width = abs(reconstructed_width)
     if reconstructed_height < 0:
-        print(f"Note: hauteur reconstruite initialement négative ({reconstructed_height:.2f}), prise en valeur absolue.")
+        logger.debug("Hauteur reconstruite négative (%.2f), prise en valeur absolue.", reconstructed_height)
         reconstructed_height = abs(reconstructed_height)
-
-
-    # print(f"bounding_box_to_polygon: AABB L={W_aabb:.2f}, H={H_aabb:.2f}, Angle={angle_degrees}")
-    # print(f"bounding_box_to_polygon: OBB reconstruit - largeur={reconstructed_width:.2f}, hauteur={reconstructed_height:.2f}")
 
     return _calculate_obb_corners(center_x, center_y, reconstructed_width, reconstructed_height, angle_degrees)
 
