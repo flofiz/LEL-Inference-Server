@@ -93,7 +93,10 @@
     if (location.protocol === "file:") document.querySelector("#online").hidden = false;
     const mimeByExtension = {jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp"};
     const jobs = new Set();
-    const parallelLimit = 12;
+    const parallelLimit = 128;
+    const uploadLimit = 6;
+    const uploadQueue = [];
+    let uploadsInFlight = 0;
     const qwen3kCropPixels = 3072 * 32 * 32;
     let selected;
     let mounted;
@@ -267,7 +270,39 @@
         }
     }
 
+    function acquireUploadSlot(signal) {
+        if (signal?.aborted) return Promise.reject(signal.reason);
+        if (uploadsInFlight < uploadLimit) {
+            uploadsInFlight++;
+            return Promise.resolve();
+        }
+        return new Promise((resolve, reject) => {
+            const entry = {resolve, reject, cleanup: null};
+            const onAbort = () => {
+                const idx = uploadQueue.indexOf(entry);
+                if (idx !== -1) uploadQueue.splice(idx, 1);
+                reject(signal.reason);
+            };
+            if (signal) {
+                signal.addEventListener("abort", onAbort, {once: true});
+                entry.cleanup = () => signal.removeEventListener("abort", onAbort);
+            }
+            uploadQueue.push(entry);
+        });
+    }
+
+    function releaseUploadSlot() {
+        while (uploadQueue.length) {
+            const next = uploadQueue.shift();
+            next.cleanup?.();
+            next.resolve();
+            return;
+        }
+        uploadsInFlight = Math.max(0, uploadsInFlight - 1);
+    }
+
     async function prepareUploadFile(file) {
+        if (file.size <= 4 * 1024 * 1024 && file.type === "image/jpeg") return file;
         try {
             const bitmap = typeof createImageBitmap === "function" ? await createImageBitmap(file) : null;
             const width = bitmap ? bitmap.width : 0;
@@ -277,7 +312,7 @@
                 return file;
             }
             const budget = qwen3kCropPixels * (width > height ? 2 / 1.03 : 1);
-            if (width * height <= budget * 1.05) {
+            if (width * height <= budget * 1.15) {
                 bitmap.close();
                 return file;
             }
@@ -310,7 +345,7 @@
         }
         const started = performance.now();
         let metadataAt = null;
-        let phase = "Préparation";
+        let phase = "File d'envoi";
         const elapsed = (from = started) => Math.floor((performance.now() - from) / 1000);
         const pending = () => state(
             metadataAt === null
@@ -320,16 +355,25 @@
         pending();
         const timer = setInterval(pending, 1000);
         try {
-            const uploadFile = await prepareUploadFile(job.file);
-            signal.throwIfAborted();
-            phase = "Envoi";
-            pending();
-            const portable = typeof openPortableTranscription === "function";
-            const response = portable ? await openPortableTranscription(uploadFile, signal)
-                : await fetch("/transcribe", {
-                    method: "POST", body: uploadFile, signal,
-                    headers: {"Content-Type": uploadFile.type || job.mime},
-                });
+            let uploadFile;
+            let response;
+            await acquireUploadSlot(signal);
+            try {
+                phase = "Préparation";
+                pending();
+                uploadFile = await prepareUploadFile(job.file);
+                signal.throwIfAborted();
+                phase = "Envoi";
+                pending();
+                const portable = typeof openPortableTranscription === "function";
+                response = portable ? await openPortableTranscription(uploadFile, signal)
+                    : await fetch("/transcribe", {
+                        method: "POST", body: uploadFile, signal,
+                        headers: {"Content-Type": uploadFile.type || job.mime},
+                    });
+            } finally {
+                releaseUploadSlot();
+            }
             if (!response.ok) throw new Error(await response.text() || `Erreur HTTP ${response.status}`);
             let complete = false;
             async function display(item) {

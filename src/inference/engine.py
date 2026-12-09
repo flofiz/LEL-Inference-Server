@@ -285,41 +285,51 @@ class HTREngine:
             cache[key] = rendered
         return rendered
 
+    def _get_loop_semaphore(self, attr_name, limit):
+        loop = asyncio.get_running_loop()
+        cached = getattr(self, attr_name, None)
+        if cached is None or cached[0] is not loop:
+            sem = asyncio.Semaphore(limit)
+            setattr(self, attr_name, (loop, sem))
+            return sem
+        return cached[1]
+
     async def _prepare_inputs_async(self, contents, prompt, *, qwen_version="qwen35", return_size=False):
         preprocessing_mod = sys.modules.get("processing.preprocessing")
         if preprocessing_mod is None:
             import processing.preprocessing as preprocessing_mod
 
         tokenizer = self.engine.get_tokenizer()
-        if return_size and hasattr(preprocessing_mod, "get_inputs_and_size_async"):
-            text_prompt = self._get_cached_prompt_text(tokenizer, prompt, qwen_version=qwen_version)
-            return await preprocessing_mod.get_inputs_and_size_async(
-                contents, tokenizer, prompt, SYSTEM,
-                qwen_version=qwen_version, enable_thinking=self.enable_thinking,
-                text_prompt=text_prompt, **self.image_settings,
-            )
-        if hasattr(preprocessing_mod, "get_inputs_async"):
-            text_prompt = self._get_cached_prompt_text(tokenizer, prompt, qwen_version=qwen_version)
-            crops = await preprocessing_mod.get_inputs_async(
-                contents, tokenizer, prompt, SYSTEM,
-                qwen_version=qwen_version, enable_thinking=self.enable_thinking,
-                text_prompt=text_prompt, **self.image_settings,
+        async with self._get_loop_semaphore("_prep_sem", 8):
+            if return_size and hasattr(preprocessing_mod, "get_inputs_and_size_async"):
+                text_prompt = self._get_cached_prompt_text(tokenizer, prompt, qwen_version=qwen_version)
+                return await preprocessing_mod.get_inputs_and_size_async(
+                    contents, tokenizer, prompt, SYSTEM,
+                    qwen_version=qwen_version, enable_thinking=self.enable_thinking,
+                    text_prompt=text_prompt, **self.image_settings,
+                )
+            if hasattr(preprocessing_mod, "get_inputs_async"):
+                text_prompt = self._get_cached_prompt_text(tokenizer, prompt, qwen_version=qwen_version)
+                crops = await preprocessing_mod.get_inputs_async(
+                    contents, tokenizer, prompt, SYSTEM,
+                    qwen_version=qwen_version, enable_thinking=self.enable_thinking,
+                    text_prompt=text_prompt, **self.image_settings,
+                )
+                return (crops, None) if return_size else crops
+            # Compatible fallback for unit tests that monkeypatch a sync SimpleNamespace(get_inputs=...).
+            loop = asyncio.get_running_loop()
+            crops = await loop.run_in_executor(
+                None,
+                lambda: list(preprocessing_mod.get_inputs(
+                    contents, tokenizer, prompt, SYSTEM,
+                    qwen_version=qwen_version, enable_thinking=self.enable_thinking,
+                    **self.image_settings,
+                )),
             )
             return (crops, None) if return_size else crops
-        # Compatible fallback for unit tests that monkeypatch a sync SimpleNamespace(get_inputs=...).
-        loop = asyncio.get_running_loop()
-        crops = await loop.run_in_executor(
-            None,
-            lambda: list(preprocessing_mod.get_inputs(
-                contents, tokenizer, prompt, SYSTEM,
-                qwen_version=qwen_version, enable_thinking=self.enable_thinking,
-                **self.image_settings,
-            )),
-        )
-        return (crops, None) if return_size else crops
 
     async def _render_inputs_for_engine(self, inputs_list):
-        """Pre-render all crops concurrently via vLLM's parallel MM executor when available."""
+        """Pre-render crops through a bounded async pool feeding GPU prefill immediately."""
         renderer = getattr(self.engine, "renderer", None)
         model_config = getattr(getattr(self.engine, "vllm_config", None), "model_config", None)
         if (
@@ -331,7 +341,9 @@ class HTREngine:
             from vllm.renderers.inputs.preprocess import parse_model_prompt
 
             parsed = [parse_model_prompt(model_config, item) for item in inputs_list]
-            return await renderer.render_cmpl_async(parsed)
+            render_workers = max(1, int(os.environ.get("VLLM_MM_WORKERS", "2") or 2))
+            async with self._get_loop_semaphore("_render_sem", render_workers):
+                return await renderer.render_cmpl_async(parsed)
         return inputs_list
 
     @staticmethod
