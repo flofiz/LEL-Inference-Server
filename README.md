@@ -1,15 +1,15 @@
 # LEL-Inference-Server
 
 Serveur d'inférence HTR (Handwritten Text Recognition) basé sur **Ray Serve**,
-**vLLM 0.34.0 (`feat/qwen35-vit-sparse`)** et **Qwen3.5-2B Distillé (`27B->2B`) BF16 PBD + RSWA**.
+**vLLM 0.34.0 (`feat/qwen35-vit-sparse`)** et **Qwen3.5-2B Distillé (`27B->2B`) BF16 3K PBD + RSWA (`10M + ASE`)**.
 
 **Documentation complète :**
-- [Déploiement branche `pbd` (référence actuelle)](docs/pbd-deployment.md) — Qwen3.5-2B Distillé (`27B->2B`) BF16, `pre_prune` 3K, `FLASH_ATTN`, CUDA Graphs décodeur (`FULL_DECODE_ONLY`), `PBD_COALESCE_STEPS=6` et **MTP3** (`K=1` optionnel pour zéro boucle).
+- [Déploiement branche `pbd` (référence actuelle)](docs/pbd-deployment.md) — Qwen3.5-2B Distillé (`27B->2B`) BF16 **3K non-pruné** (`+ 10M synthétique + ASE`), `FLASH_ATTN`, CUDA Graphs décodeur (`FULL_DECODE_ONLY`), `PBD_COALESCE_STEPS=6` et **MTP3** (`max_num_seqs = 160` sur A40 ECC, ou `K=1` à `max_num_seqs = 256`).
 - [Guide de maintenance RSWA, HTML et démo](docs/guide-maintenance-rswa.md) — comparaison avec le serveur d'origine, API, tests et procédure de retour arrière vers le chemin AR historique.
 
 ---
 
-## Mise à jour rapide (`pbd` — Qwen3.5-2B Distillé BF16)
+## Mise à jour rapide (`pbd` — Qwen3.5-2B Distillé 3K `10M+ASE` BF16)
 
 Sur le serveur d'inférence (serveur arrêté) :
 
@@ -38,9 +38,9 @@ journalctl -u lel -n 100 --no-pager
 
 > **Notes importantes :**
 > - **Ne pas exécuter `uv sync` après `install_vllm_pbd.sh`** (sinon la roue PyPI `vllm` écrase le fork editable). Si besoin de synchroniser les dépendances, le faire **avant** `install_vllm_pbd.sh`.
-> - **Surcharges locales :** vérifier `systemctl cat lel` et `server.local.toml` qu'aucun `HTR_MODEL_PATH` ne pointe encore vers l'ancien checkpoint 4B.
-> - **A40 48 Go (`K=3` vs `K=1`) :** `server.toml` active `mtp_tokens = 3` et `max_num_seqs = 256` (`~46.1 GiB` pic VRAM à `c=256`). Si l'A40 a ECC activé (`46 068 MiB` utilisables) ou si tu préfères `0` boucle garantie (`403/403 stop`), surcharge dans `server.local.toml` avec `mtp_tokens = 1` (et/ou `max_num_seqs = 160`).
-> - **Variables automatiques PBD :** `HTREngine` positionne par défaut (`os.environ.setdefault`) `VLLM_MM_WORKERS=8`, `PBD_COALESCE_STEPS=6` et `QWEN35_VIT_SPARSE_JSON='{"mode":"none","halo_skip_enabled":false}'`.
+> - **Surcharges locales :** vérifier `systemctl cat lel` et `server.local.toml` qu'aucun `HTR_MODEL_PATH`, `HTR_MAX_NUM_SEQS` ou `HTR_MTP_TOKENS` ne pointe encore vers l'ancien checkpoint `4B` ou `05122026`.
+> - **A40 48 Go (`max_num_seqs = 160` + `K=3` vs `256` + `K=1`) :** sans `pre_prune`, une page consomme ~`2 972` prompt tokens au lieu de `~2 326`. `server.toml` règle donc par défaut **`mtp_tokens = 3` et `max_num_seqs = 160`** (`0` préemption et `< 44 GiB` sur A40 ECC). Pour servir à **`max_num_seqs = 256`** sur A40 48 Go, surcharge dans `server.local.toml` avec `mtp_tokens = 1` (`168.8 ppm` @ `c=256`, `39.7 GiB` pic, `0` préemption).
+> - **Variables automatiques PBD :** `HTREngine` positionne par défaut (`os.environ.setdefault`) `VLLM_MM_WORKERS=8`, `PBD_COALESCE_STEPS=6` et `QWEN35_VIT_SPARSE_JSON='{"mode":"none","halo_skip_enabled":false}'` (inoffensif en mode non-pruné et compatible avec d'anciens checkpoints `pre_prune`).
 > - Les instructions plus bas utilisant `rswa_patch.py` concernent uniquement l'ancien chemin RSWA autorégressif (`feat/rswa`), pas `pbd`.
 
 ---
@@ -485,7 +485,7 @@ si l'objectif est la vitesse de transcription complète.
 
 ## Modèle
 
-- **Checkpoint PBD par défaut** : `/home/fizainef/Weights/Qwen3.5-2B-05122026-sft-html-rswa-w512-v3072-preprune-t25d1-pbd-distill27b` (`Paradoxis/Qwen3.5-2B-05122026-sft-html-rswa-w512-v3072-preprune-t25d1-pbd-distill27b`, téléchargeable via `.venv/bin/python scripts/download_weights.py`)
+- **Checkpoint PBD par défaut** : `/home/fizainef/Weights/Qwen3.5-2B-08122026-sft-html-rswa-w512-v3072-pbd-distill27b-10m-ase-synth` (`Paradoxis/Qwen3.5-2B-08122026-sft-html-rswa-w512-v3072-pbd-distill27b-10m-ase-synth`, dépôt privé, téléchargeable via `.venv/bin/python scripts/download_weights.py`)
 - **Sorties disponibles** : TSV converti en polygones ou HTML par fragment.
 
 ### Ancien checkpoint Qwen2.5 (historique)
@@ -506,7 +506,7 @@ si l'objectif est la vitesse de transcription complète.
 
 | Paramètre | Valeur |
 |-----------|--------|
-| `max_num_seqs` | 256 |
+| `max_num_seqs` | 160 |
 | `max_model_len` | 24576 |
 | `max_num_batched_tokens` | 16384 |
 | `dtype` | bfloat16 |

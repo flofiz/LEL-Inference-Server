@@ -15,9 +15,9 @@ def test_server_toml_defaults_and_local_overrides(config, tmp_path):
     root, load = config
     (tmp_path / "server.toml").write_bytes((root / "server.toml").read_bytes())
     defaults = load(tmp_path, {})
-    assert defaults["model"].endswith("/Qwen3.5-2B-05122026-sft-html-rswa-w512-v3072-preprune-t25d1-pbd-distill27b")
+    assert defaults["model"].endswith("/Qwen3.5-2B-08122026-sft-html-rswa-w512-v3072-pbd-distill27b-10m-ase-synth")
     assert defaults["mtp_tokens"] == 3 and defaults["require_rswa"] is True
-    assert defaults["max_num_seqs"] == 256
+    assert defaults["max_num_seqs"] == 160
     assert defaults["max_model_len"] == 24576
     assert defaults["mm_encoder_attn_backend"] == "FLASH_ATTN"
     assert defaults["mm_processor_cache_gb"] == 0
