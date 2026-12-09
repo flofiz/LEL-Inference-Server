@@ -590,7 +590,7 @@ curl 'http://localhost:9090/api/v1/query?query=ray_serve_deployment_replica_heal
 
 Datasource Prometheus configurée (`uid=dfkcwax8nb400f`, url=`http://localhost:9090`).
 
-**4 dashboards importés** (générés depuis le code Ray) :
+**4 dashboards Ray importés** (générés depuis le code Ray) + **1 dashboard vLLM/HTR dédié** (`observability/grafana/dashboards/vllm.json`, titre `LeLRay - vLLM`, sans unités `c/s` et rafraîchissement `30s`) :
 
 | Dashboard | URL | Panels |
 |-----------|-----|--------|
@@ -598,6 +598,14 @@ Datasource Prometheus configurée (`uid=dfkcwax8nb400f`, url=`http://localhost:9
 | Serve Dashboard | `/d/rayServeDashboard` | 22 |
 | Serve Deployment Dashboard | `/d/rayServeDeploymentDashboard` | 15 |
 | Data Dashboard | `/d/rayDataDashboard` | 18 |
+| LeLRay - vLLM | `/d/lellray-vllm` | 15 |
+
+Pour importer `LeLRay - vLLM` dans un Grafana local :
+```bash
+curl -fsS -u admin:'giN!M3yqG&?HPeDK' -H 'Content-Type: application/json' \
+  -d "{\"dashboard\": $(sed 's/"uid": "prometheus"/"uid": "dfkcwax8nb400f"/g' observability/grafana/dashboards/vllm.json), \"overwrite\": true, \"folderId\": 0}" \
+  http://localhost:3000/api/dashboards/db
+```
 
 Pour régénérer les dashboards après une mise à jour de Ray :
 

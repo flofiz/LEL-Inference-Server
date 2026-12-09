@@ -172,7 +172,7 @@ def build_dashboard():
             "sum(rate(ray_vllm_generation_tokens_total[1m]))",
             0,
             4,
-            unit="ops",
+            unit="short",
         ),
 
         stat_panel(
@@ -181,7 +181,7 @@ def build_dashboard():
             "sum(rate(ray_vllm_prompt_tokens_total[1m]))",
             4,
             4,
-            unit="ops",
+            unit="short",
         ),
 
         stat_panel(
@@ -338,7 +338,7 @@ def build_dashboard():
         "timezone": "browser",
         "schemaVersion": 41,
         "version": 1,
-        "refresh": "5s",
+        "refresh": "30s",
         "time": {
             "from": "now-15m",
             "to": "now",

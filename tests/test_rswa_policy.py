@@ -363,7 +363,7 @@ def test_pbd_engine_applies_optimal_env_defaults(rswa_policy, monkeypatch, expor
     assert captured["args"]["mm_encoder_attn_backend"] == "FLASH_ATTN"
     assert captured["args"]["enforce_eager"] is False
     assert captured["args"]["compilation_config"]["cudagraph_mode"] == "FULL_DECODE_ONLY"
-    assert engine_mod.os.environ["VLLM_MM_WORKERS"] == "8"
+    assert engine_mod.os.environ["VLLM_MM_WORKERS"] == "2"
     assert engine_mod.os.environ["PBD_COALESCE_STEPS"] == "6"
     assert json.loads(engine_mod.os.environ["QWEN35_VIT_SPARSE_JSON"]) == {
         "mode": "none", "halo_skip_enabled": False,

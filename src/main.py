@@ -4,7 +4,6 @@ from ray import serve
 from api.demo_cors import PortableDemoCors
 from starlette.responses import FileResponse, StreamingResponse, Response
 from starlette.requests import Request
-from starlette.middleware.base import BaseHTTPMiddleware
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import FastAPI
 from inference.engine import HTREngine
@@ -16,15 +15,22 @@ DEMO_HTML = Path(__file__).resolve().parents[1] / "demo-lettres-en-lumieres.html
 
 app = FastAPI()
 
-class MaintenanceMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request, call_next):
-        if os.path.exists(MAINTENANCE_FILE):
-            return Response(
+class MaintenanceMiddleware:
+    """Pure ASGI maintenance check without BaseHTTPMiddleware streaming overhead."""
+
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and os.path.exists(MAINTENANCE_FILE):
+            response = Response(
                 content="Service en maintenance. Veuillez réessayer plus tard.",
                 status_code=200,
                 headers={"Retry-After": "3600"},
             )
-        return await call_next(request)
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 app.add_middleware(MaintenanceMiddleware)
 app.add_middleware(PortableDemoCors)

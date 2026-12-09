@@ -193,3 +193,72 @@ def test_benchmark_diagnostics_requires_enabled_local_request(html_output):
     request.url.hostname = "127.0.0.1"
     request.client.host = "192.0.2.1"
     assert not htr.benchmark_requested(request)
+
+
+def test_html_transcription_avoids_double_decode_on_real_upload_path(html_output, monkeypatch, caplog):
+    from io import BytesIO
+    from PIL import Image
+    from inference.engine import HTREngine
+    from processing import preprocessing
+    from templates.tasks.HTML import HTML_PBD_PROMPT
+
+    caplog.set_level("INFO", logger="ray.serve")
+    pil_open_calls = 0
+    orig_open = Image.open
+
+    def counted_open(*args, **kwargs):
+        nonlocal pil_open_calls
+        pil_open_calls += 1
+        return orig_open(*args, **kwargs)
+
+    monkeypatch.setattr(preprocessing.Image, "open", counted_open)
+    monkeypatch.setitem(sys.modules, "vllm.sampling_params", SimpleNamespace(
+        RequestOutputKind=SimpleNamespace(FINAL_ONLY="final", DELTA="delta"),
+        SamplingParams=lambda **kwargs: kwargs,
+    ))
+    ids = cycle(("left-id", "right-id"))
+    monkeypatch.setitem(sys.modules, "vllm.utils", SimpleNamespace(random_uuid=lambda: next(ids)))
+
+    buf = BytesIO()
+    Image.new("RGB", (320, 160), color=(210, 210, 210)).save(buf, format="PNG")
+    payload = buf.getvalue()
+
+    class FakeUpload:
+        filename = "double.png"
+
+        async def read(self):
+            return payload
+
+    class FakeRequest:
+        headers = {}
+        client = None
+        url = SimpleNamespace(hostname="localhost")
+
+        async def form(self):
+            return {"image": FakeUpload()}
+
+    class FakeTokenizer:
+        def apply_chat_template(self, messages, **options):
+            return "prompt"
+
+    async def generate(inputs, params, request_id):
+        yield SimpleNamespace(outputs=[SimpleNamespace(text="<p>OK</p>", finish_reason="stop")])
+
+    htr = HTREngine.__new__(HTREngine)
+    htr.name = "qwen"
+    htr.logger = html_output.logger
+    htr.enable_thinking = False
+    htr.is_pbd = True
+    htr.image_settings = {"patch_size": 32, "max_patches": 3072}
+    htr.html_prompt = HTML_PBD_PROMPT
+    htr.engine = SimpleNamespace(
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(max_model_len=html_output.HTML_CONTEXT_LENGTH)),
+        get_tokenizer=lambda: FakeTokenizer(),
+        generate=generate,
+    )
+
+    response = asyncio.run(htr.transcribe_html(FakeRequest(), stream=True))
+    assert pil_open_calls == 1
+    assert "htr_preprocess;dur=" in response.headers["server-timing"]
+    assert "htr_read;dur=" in response.headers["server-timing"]
+    assert any("HTR_HTML_PREPROCESS " in r.getMessage() for r in caplog.records)

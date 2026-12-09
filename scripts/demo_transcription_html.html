@@ -93,7 +93,8 @@
     if (location.protocol === "file:") document.querySelector("#online").hidden = false;
     const mimeByExtension = {jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp"};
     const jobs = new Set();
-    const parallelLimit = 128;
+    const parallelLimit = 12;
+    const qwen3kCropPixels = 3072 * 32 * 32;
     let selected;
     let mounted;
     let downloadUrl;
@@ -266,6 +267,37 @@
         }
     }
 
+    async function prepareUploadFile(file) {
+        try {
+            const bitmap = typeof createImageBitmap === "function" ? await createImageBitmap(file) : null;
+            const width = bitmap ? bitmap.width : 0;
+            const height = bitmap ? bitmap.height : 0;
+            if (!bitmap || !width || !height) {
+                bitmap?.close?.();
+                return file;
+            }
+            const budget = qwen3kCropPixels * (width > height ? 2 / 1.03 : 1);
+            if (width * height <= budget * 1.05) {
+                bitmap.close();
+                return file;
+            }
+            const scale = Math.sqrt(budget / (width * height));
+            const targetW = Math.max(1, Math.round(width * scale));
+            const targetH = Math.max(1, Math.round(height * scale));
+            const canvas = document.createElement("canvas");
+            canvas.width = targetW;
+            canvas.height = targetH;
+            const ctx = canvas.getContext("2d");
+            ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+            bitmap.close();
+            const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.92));
+            if (!blob || blob.size >= file.size) return file;
+            return new File([blob], file.name.replace(/\.[^.]+$/, "") + ".jpg", {type: "image/jpeg"});
+        } catch {
+            return file;
+        }
+    }
+
     async function transcribe(job) {
         const signal = job.controller.signal;
         function state(label, error = false) {
@@ -277,22 +309,33 @@
             if (job === selected) refresh();
         }
         const started = performance.now();
-        const elapsed = () => Math.floor((performance.now() - started) / 1000);
-        const pending = () => state(`En cours · ${elapsed()} s`);
+        let metadataAt = null;
+        let phase = "Préparation";
+        const elapsed = (from = started) => Math.floor((performance.now() - from) / 1000);
+        const pending = () => state(
+            metadataAt === null
+                ? `${phase} · ${elapsed()} s`
+                : `Transcription · ${elapsed(metadataAt)} s (total ${elapsed()} s)`
+        );
         pending();
         const timer = setInterval(pending, 1000);
         try {
+            const uploadFile = await prepareUploadFile(job.file);
+            signal.throwIfAborted();
+            phase = "Envoi";
+            pending();
             const portable = typeof openPortableTranscription === "function";
-            const response = portable ? await openPortableTranscription(job.file, signal)
+            const response = portable ? await openPortableTranscription(uploadFile, signal)
                 : await fetch("/transcribe", {
-                    method: "POST", body: job.file, signal,
-                    headers: {"Content-Type": job.mime},
+                    method: "POST", body: uploadFile, signal,
+                    headers: {"Content-Type": uploadFile.type || job.mime},
                 });
             if (!response.ok) throw new Error(await response.text() || `Erreur HTTP ${response.status}`);
             let complete = false;
             async function display(item) {
                 signal.throwIfAborted();
                 if (item.type === "preview") {
+                    if (metadataAt === null) metadataAt = performance.now();
                     job.preview = item.html;
                     if (job === selected) refresh();
                 } else if (item.type === "page") {
@@ -303,12 +346,14 @@
                     clearInterval(timer);
                     job.exportHtml = item.html;
                     job.preview = null;
-                    state(item.hasErrors ? "Transcription partielle" : `Terminée · ${elapsed()} s`, item.hasErrors);
+                    const totalS = elapsed();
+                    const modelNote = metadataAt !== null ? ` · modèle ${elapsed(metadataAt)} s` : "";
+                    state(item.hasErrors ? "Transcription partielle" : `Terminée · ${totalS} s${modelNote}`, item.hasErrors);
                 } else if (item.type === "error") {
                     throw new Error(item.message);
                 }
             }
-            await readEvents(response, portable ? portableEvents(job.file, display) : display);
+            await readEvents(response, portable ? portableEvents(uploadFile, display) : display);
             if (!complete) throw new Error("Le flux de transcription a été interrompu.");
         } catch (error) {
             state(error.message || "La transcription a échoué.", true);

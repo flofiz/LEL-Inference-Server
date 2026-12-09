@@ -39,7 +39,7 @@ Si `../vllm-pbd` contenait un ancien checkout patché localement (ex. anciens `-
 Vérifier `systemctl cat lel` et `server.local.toml` : d'anciens `HTR_MODEL_PATH`, `HTR_CONFIG_PATH` ou `HTR_MTP_TOKENS` peuvent écraser les nouveaux défauts de `server.toml`.
 
 `HTREngine` applique automatiquement (via `os.environ.setdefault`) pour les modèles PBD :
-- `VLLM_MM_WORKERS=8`
+- `VLLM_MM_WORKERS=2`
 - `PBD_COALESCE_STEPS=6`
 - `QWEN35_VIT_SPARSE_JSON='{"mode":"none","halo_skip_enabled":false}'` (désactive `Halo-Skip` tout en gardant `pre_prune` actif)
 

@@ -115,10 +115,15 @@ def render_chat_prompt(tokenizer, PROMPT, SYSTEM, qwen_version="qwen25", enable_
     )
 
 
-def _decode_and_split_bytes(image_bytes):
+def _decode_and_split_bytes_with_size(image_bytes):
     with Image.open(BytesIO(image_bytes)) as opened:
         rgb_image = opened.convert("RGB")
     crops, offsets = cut_image(rgb_image)
+    return crops, offsets, rgb_image.size
+
+
+def _decode_and_split_bytes(image_bytes):
+    crops, offsets, _ = _decode_and_split_bytes_with_size(image_bytes)
     return crops, offsets
 
 
@@ -173,7 +178,7 @@ def get_inputs(
         yield _build_engine_dict(crop, rendered_prompt), ratios, offset
 
 
-async def get_inputs_async(
+async def get_inputs_and_size_async(
     image,
     tokenizer,
     PROMPT,
@@ -185,11 +190,11 @@ async def get_inputs_async(
     max_patches=None,
     text_prompt=None,
 ):
-    """Decode once and resize all page crops concurrently across the preprocess thread pool."""
+    """Decode once, extract `(width, height)`, and resize all page crops concurrently."""
     settings = image_settings(qwen_version, patch_size=patch_size, max_patches=max_patches)
     loop = asyncio.get_running_loop()
-    raw_crops, offsets = await loop.run_in_executor(
-        _PREPROCESS_EXECUTOR, _decode_and_split_bytes, image
+    raw_crops, offsets, image_size = await loop.run_in_executor(
+        _PREPROCESS_EXECUTOR, _decode_and_split_bytes_with_size, image
     )
     rendered_prompt = text_prompt
     if rendered_prompt is None:
@@ -209,7 +214,29 @@ async def get_inputs_async(
             for crop in raw_crops
         )
     )
-    return [
+    crops = [
         (_build_engine_dict(crop, rendered_prompt), ratios, offset)
         for (crop, ratios), offset in zip(resized, offsets, strict=True)
     ]
+    return crops, image_size
+
+
+async def get_inputs_async(
+    image,
+    tokenizer,
+    PROMPT,
+    SYSTEM,
+    qwen_version="qwen25",
+    *,
+    enable_thinking=False,
+    patch_size=None,
+    max_patches=None,
+    text_prompt=None,
+):
+    """Decode once and resize all page crops concurrently across the preprocess thread pool."""
+    crops, _ = await get_inputs_and_size_async(
+        image, tokenizer, PROMPT, SYSTEM,
+        qwen_version=qwen_version, enable_thinking=enable_thinking,
+        patch_size=patch_size, max_patches=max_patches, text_prompt=text_prompt,
+    )
+    return crops

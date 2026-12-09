@@ -121,7 +121,9 @@ class HTREngine:
         self._special_ids_cache = None
         if self.rswa_policy is not None:
             if self.is_pbd:
-                os.environ.setdefault("VLLM_MM_WORKERS", "8")
+                # 2 threads minimize GIL contention in Qwen3VLProcessor across concurrent requests
+                # (8 threads slow 66 concurrent crops down ~6.8x due to GIL/lock thrashing).
+                os.environ.setdefault("VLLM_MM_WORKERS", "2")
                 os.environ.setdefault("PBD_COALESCE_STEPS", "6")
                 # Keep CPU pre_prune active while disabling Halo-Skip (-0.4% speed vs +1.0% CER + 2 loops).
                 os.environ.setdefault(
@@ -283,22 +285,30 @@ class HTREngine:
             cache[key] = rendered
         return rendered
 
-    async def _prepare_inputs_async(self, contents, prompt, *, qwen_version="qwen35"):
+    async def _prepare_inputs_async(self, contents, prompt, *, qwen_version="qwen35", return_size=False):
         preprocessing_mod = sys.modules.get("processing.preprocessing")
         if preprocessing_mod is None:
             import processing.preprocessing as preprocessing_mod
 
         tokenizer = self.engine.get_tokenizer()
-        if hasattr(preprocessing_mod, "get_inputs_async"):
+        if return_size and hasattr(preprocessing_mod, "get_inputs_and_size_async"):
             text_prompt = self._get_cached_prompt_text(tokenizer, prompt, qwen_version=qwen_version)
-            return await preprocessing_mod.get_inputs_async(
+            return await preprocessing_mod.get_inputs_and_size_async(
                 contents, tokenizer, prompt, SYSTEM,
                 qwen_version=qwen_version, enable_thinking=self.enable_thinking,
                 text_prompt=text_prompt, **self.image_settings,
             )
+        if hasattr(preprocessing_mod, "get_inputs_async"):
+            text_prompt = self._get_cached_prompt_text(tokenizer, prompt, qwen_version=qwen_version)
+            crops = await preprocessing_mod.get_inputs_async(
+                contents, tokenizer, prompt, SYSTEM,
+                qwen_version=qwen_version, enable_thinking=self.enable_thinking,
+                text_prompt=text_prompt, **self.image_settings,
+            )
+            return (crops, None) if return_size else crops
         # Compatible fallback for unit tests that monkeypatch a sync SimpleNamespace(get_inputs=...).
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
+        crops = await loop.run_in_executor(
             None,
             lambda: list(preprocessing_mod.get_inputs(
                 contents, tokenizer, prompt, SYSTEM,
@@ -306,6 +316,7 @@ class HTREngine:
                 **self.image_settings,
             )),
         )
+        return (crops, None) if return_size else crops
 
     async def _render_inputs_for_engine(self, inputs_list):
         """Pre-render all crops concurrently via vLLM's parallel MM executor when available."""
@@ -451,11 +462,15 @@ class HTREngine:
     async def may_abort_request(self, request_id) -> None:
         await self.engine.abort(request_id)
 
-    async def _read_image(self, request):
+    async def _read_upload(self, request):
         form = await request.form()
-        image = form['image']
+        image = form["image"]
         contents = await image.read()
         self.logger.info("%s", image.filename)
+        return contents
+
+    async def _read_image(self, request):
+        contents = await self._read_upload(request)
 
         def image_size():
             with Image.open(BytesIO(contents)) as page:
@@ -465,10 +480,42 @@ class HTREngine:
         metadata = {"imageWidth": image_width, "imageHeight": image_height, "model": self.name}
         return contents, metadata
 
+    async def _read_and_prepare(self, request, prompt, *, qwen_version="qwen35"):
+        read_start = time.perf_counter()
+        custom_read = getattr(self._read_image, "__func__", None) is not HTREngine._read_image
+        if custom_read:
+            contents, metadata = await self._read_image(request)
+            read_s = time.perf_counter() - read_start
+            prep_start = time.perf_counter()
+            crops = await self._prepare_inputs_async(contents, prompt, qwen_version=qwen_version)
+            prep_s = time.perf_counter() - prep_start
+            return contents, metadata, crops, read_s, prep_s
+
+        contents = await self._read_upload(request)
+        read_s = time.perf_counter() - read_start
+        prep_start = time.perf_counter()
+        crops, size = await self._prepare_inputs_async(
+            contents, prompt, qwen_version=qwen_version, return_size=True,
+        )
+        if size is None:
+            def image_size():
+                with Image.open(BytesIO(contents)) as page:
+                    return page.size
+            size = await asyncio.to_thread(image_size)
+        image_width, image_height = size
+        metadata = {"imageWidth": image_width, "imageHeight": image_height, "model": self.name}
+        prep_s = time.perf_counter() - prep_start
+        return contents, metadata, crops, read_s, prep_s
+
     async def transcribe(self, request: Request, stream: bool = False) -> Response:
-        contents, metadata = await self._read_image(request)
+        contents, metadata, crops, _, _ = await self._read_and_prepare(
+            request, self.tsv_prompt, qwen_version=QWEN_VERSION,
+        )
         request_dict = {"max_tokens": 4096*3, "logprobs": 1}
-        return await self.__call__(request = request, image = contents, prompt = "", metadata = metadata, request_dict = request_dict, stream = stream)
+        return await self.__call__(
+            request=request, image=contents, prompt="", metadata=metadata,
+            request_dict=request_dict, stream=stream, prepared_crops=crops,
+        )
 
     async def transcribe_html(self, request: Request, stream: bool = False) -> Response:
         from vllm.sampling_params import RequestOutputKind, SamplingParams
@@ -478,11 +525,14 @@ class HTREngine:
         if context < HTML_CONTEXT_LENGTH:
             raise HTTPException(503, f"HTML transcription requires a context of at least {HTML_CONTEXT_LENGTH} tokens")
 
-        contents, metadata = await self._read_image(request)
-        preprocess_start = time.perf_counter()
-        crops = await self._prepare_inputs_async(contents, self.html_prompt, qwen_version="qwen35")
+        contents, metadata, crops, read_s, prep_s = await self._read_and_prepare(
+            request, self.html_prompt, qwen_version="qwen35",
+        )
+        render_start = time.perf_counter()
         rendered_inputs = await self._render_inputs_for_engine([inputs for inputs, _, _ in crops])
-        preprocess_ms = (time.perf_counter() - preprocess_start) * 1000
+        render_s = time.perf_counter() - render_start
+        preprocess_ms = (prep_s + render_s) * 1000
+        read_ms = read_s * 1000
         sampling = SamplingParams(
             temperature=0.0,
             max_tokens=HTML_MAX_TOKENS,
@@ -493,6 +543,11 @@ class HTREngine:
             for _, ratios, offset in crops
         ]
         request_ids = [random_uuid() for _ in crops]
+        if hasattr(self, "logger") and self.logger is not None:
+            self.logger.info(
+                "HTR_HTML_PREPROCESS request_ids=%s bytes=%d crops=%d read_s=%.3f prep_s=%.3f render_s=%.3f",
+                ",".join(request_ids), len(contents), len(crops), read_s, prep_s, render_s,
+            )
         outputs = [
             self.engine.generate(rendered, sampling, request_id=request_id)
             for rendered, request_id in zip(rendered_inputs, request_ids, strict=True)
@@ -504,7 +559,7 @@ class HTREngine:
                 headers={
                     "X-Accel-Buffering": "no",
                     "Cache-Control": "no-cache, no-transform",
-                    "Server-Timing": f"htr_preprocess;dur={preprocess_ms:.3f}",
+                    "Server-Timing": f"htr_preprocess;dur={preprocess_ms:.3f}, htr_read;dur={read_ms:.3f}",
                     "X-HTR-Fragment-Ids": ", ".join(request_ids),
                 },
             )
@@ -529,7 +584,7 @@ class HTREngine:
 
     #TODO: retranscribe endpoint
 
-    async def __call__(self, request: Request, image: Image, prompt: str, metadata: dict, request_dict: dict, stream: bool = False) -> Response:
+    async def __call__(self, request: Request, image: Image, prompt: str, metadata: dict, request_dict: dict, stream: bool = False, prepared_crops=None) -> Response:
         """Generate completion for the request.
 
         The request should be a JSON object with the following fields:
@@ -552,7 +607,9 @@ class HTREngine:
             output_kind=RequestOutputKind.DELTA,
             **request_dict,
         )
-        crops = await self._prepare_inputs_async(image, self.tsv_prompt, qwen_version=QWEN_VERSION)
+        crops = prepared_crops if prepared_crops is not None else await self._prepare_inputs_async(
+            image, self.tsv_prompt, qwen_version=QWEN_VERSION,
+        )
         rendered_inputs = await self._render_inputs_for_engine([inputs for inputs, _, _ in crops])
 
         for rendered, (_, ratio, offset) in zip(rendered_inputs, crops, strict=True):

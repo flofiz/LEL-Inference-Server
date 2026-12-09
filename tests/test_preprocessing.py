@@ -88,3 +88,31 @@ def test_get_inputs_async_parallelizes_double_page_crops(preprocessing, monkeypa
         crop = inputs["multi_modal_data"]["image"][0]
         assert crop.size == (128, 64)
         assert crop.getpixel((0, 0)) == (200, 175, 130)
+
+
+def test_get_inputs_and_size_async_decodes_image_once(preprocessing, monkeypatch):
+    import asyncio
+
+    decode_calls = 0
+    orig_decode = preprocessing._decode_and_split_bytes_with_size
+
+    def counted_decode(image_bytes):
+        nonlocal decode_calls
+        decode_calls += 1
+        return orig_decode(image_bytes)
+
+    monkeypatch.setattr(preprocessing, "_decode_and_split_bytes_with_size", counted_decode)
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, **options):
+            return "prompt"
+
+    image = BytesIO()
+    Image.new("RGB", (320, 160), color=(10, 20, 30)).save(image, format="PNG")
+    crops, size = asyncio.run(preprocessing.get_inputs_and_size_async(
+        image.getvalue(), Tokenizer(), "prompt", "system", "qwen35",
+        patch_size=64, max_patches=4,
+    ))
+    assert decode_calls == 1
+    assert size == (320, 160)
+    assert [offset for _, _, offset in crops] == [0, 155]
