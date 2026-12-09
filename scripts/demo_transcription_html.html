@@ -355,6 +355,7 @@
         pending();
         const timer = setInterval(pending, 1000);
         try {
+            const portable = typeof openPortableTranscription === "function";
             let uploadFile;
             let response;
             await acquireUploadSlot(signal);
@@ -365,7 +366,6 @@
                 signal.throwIfAborted();
                 phase = "Envoi";
                 pending();
-                const portable = typeof openPortableTranscription === "function";
                 response = portable ? await openPortableTranscription(uploadFile, signal)
                     : await fetch("/transcribe", {
                         method: "POST", body: uploadFile, signal,
