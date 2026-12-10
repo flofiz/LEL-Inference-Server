@@ -7,11 +7,11 @@ from pathlib import Path
 from huggingface_hub import snapshot_download
 
 DEFAULT_REPO_ID = (
-    "Paradoxis/Qwen3.5-2B-08122026-sft-html-rswa-w512-v3072-pbd-distill27b-10m-ase-synth"
+    "Paradoxis/Qwen3.5-2B-10122026-sft-html-rswa-w512-v3072-pbd-replay-tables-v2"
 )
 DEFAULT_DEST = (
     "/home/fizainef/Weights/"
-    "Qwen3.5-2B-08122026-sft-html-rswa-w512-v3072-pbd-distill27b-10m-ase-synth"
+    "Qwen3.5-2B-10122026-sft-html-rswa-w512-v3072-pbd-replay-tables-v2"
 )
 REQUIRED_FILES = (
     "config.json",

@@ -1,5 +1,5 @@
 [engine]
-model = "/home/fizainef/Weights/Qwen3.5-2B-08122026-sft-html-rswa-w512-v3072-pbd-distill27b-10m-ase-synth"
+model = "/home/fizainef/Weights/Qwen3.5-2B-10122026-sft-html-rswa-w512-v3072-pbd-replay-tables-v2"
 max_num_seqs = 160
 max_model_len = 24576
 max_num_batched_tokens = 16384
