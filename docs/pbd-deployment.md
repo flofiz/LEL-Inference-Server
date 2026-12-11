@@ -1,8 +1,8 @@
-# Déploiement de la branche `pbd` — Qwen3.5-2B Distillé (`27B->2B`) 3K non-pruné (`10M + ASE`) BF16
+# Déploiement de la branche `pbd` — Qwen3.5-2B Distillé (`27B->2B`) 3K non-pruné (`10M + ASE + tables_v3`) BF16
 
 Cette branche déploie le checkpoint de production
-`/home/fizainef/Weights/Qwen3.5-2B-10122026-sft-html-rswa-w512-v3072-pbd-replay-tables-v2`
-(`4.24 GiB` BF16, **3K non-pruné**, distillation `27B->2B` sur S3 sans ANU/Latour + `10M` normalisé/synthétique + `ASE` mis à jour + `tables_v2`, **PBD post**, RSWA `w=512`, `FLASH_ATTN` côté ViT,
+`/home/fizainef/Weights/Qwen3.5-2B-11122026-sft-html-rswa-w512-v3072-pbd-distill27b-10m-ase-tables-v3`
+(`4.24 GiB` BF16, **3K non-pruné**, entraînement complet `27B->2B` sur Gold/S3 nettoyés sans ANU/Latour + `10M` normalisé/synthétique + `ASE` + `ASE_overlap_aug` + `tables_v3` avec `rowspan="4"`, 9 polices cursives, prénoms contemporains, et augmentations de scan/redimensionnement/JPEG, **PBD post**, RSWA `w=512`, `FLASH_ATTN` côté ViT,
 CUDA Graphs décodeur **`FULL_DECODE_ONLY`**, **`PBD_COALESCE_STEPS=6`** et **MTP3** avec `max_num_seqs = 160`, ou `K=1` à `max_num_seqs = 256`).
 Les endpoints et le client de démo restent identiques. `feat/rswa` garde son moteur et sa configuration AR.
 
@@ -30,7 +30,7 @@ Cette révision inclut nativement :
 
 Si `../vllm-pbd` contenait un ancien checkout patché localement (ex. anciens `--apply-mtp` / `--apply-vision-graph`), exécuter `git -C ../vllm-pbd restore .` avant `bash scripts/install_vllm_pbd.sh`.
 
-`scripts/download_weights.py` télécharge le dépôt privé `Paradoxis/Qwen3.5-2B-10122026-sft-html-rswa-w512-v3072-pbd-replay-tables-v2` vers `/home/fizainef/Weights/Qwen3.5-2B-10122026-sft-html-rswa-w512-v3072-pbd-replay-tables-v2` (configurable via `--dest` ou `HTR_MODEL_PATH`) et vérifie les manifestes requis (`pbd_config.json`, `rswa_training.json`, `box_head_state.pt`, `mtp_weights.safetensors`). Ce modèle est **non-pruné** (`vision_pruning.json` absent).
+`scripts/download_weights.py` télécharge le dépôt privé `Paradoxis/Qwen3.5-2B-11122026-sft-html-rswa-w512-v3072-pbd-distill27b-10m-ase-tables-v3` vers `/home/fizainef/Weights/Qwen3.5-2B-11122026-sft-html-rswa-w512-v3072-pbd-distill27b-10m-ase-tables-v3` (configurable via `--dest` ou `HTR_MODEL_PATH`) et vérifie les manifestes requis (`pbd_config.json`, `rswa_training.json`, `box_head_state.pt`, `mtp_weights.safetensors`). Ce modèle est **non-pruné** (`vision_pruning.json` absent).
 
 **Ne pas exécuter `uv sync` après l'installation du fork**, ni utiliser `uv run` sans `--no-sync` : la résolution du dépôt pointe vers la roue PyPI.
 
@@ -51,7 +51,7 @@ uv run --no-sync --with pytest pytest tests/test_server_config.py tests/test_rsw
 uv run --no-sync --with pytest pytest tests/test_rswa_kernel.py -v
 
 HTR_MTP_TOKENS=3 \
-HTR_RSWA_TEST_MODEL=/home/fizainef/Weights/Qwen3.5-2B-10122026-sft-html-rswa-w512-v3072-pbd-replay-tables-v2 \
+HTR_RSWA_TEST_MODEL=/home/fizainef/Weights/Qwen3.5-2B-11122026-sft-html-rswa-w512-v3072-pbd-distill27b-10m-ase-tables-v3 \
 uv run --no-sync --with pytest pytest tests/test_rswa_checkpoint.py -v -s \
   --image-path ../FRAD021_B_012126_00013.jpg
 
@@ -78,7 +78,7 @@ uv run --no-sync --with pytest pytest tests/test_transcribe.py -v \
 
 ## 3. Choix `mtp_tokens = 3` vs `mtp_tokens = 1` (et A40 48 Go)
 
-- **`mtp_tokens = 3` + `max_num_seqs = 160` (défaut dans `server.toml`) :** meilleure qualité globale (`403p` CER end-to-end `0.0627`, `avg_iou=0.8177`, `civil=713/720`, `142.3 ppm` @ `c=128`, `0` préemption, `< 44 GiB` sur A40 ECC `46 068 MiB`). Sans `pre_prune`, monter jusqu'à `c=256` en `K=3` saturerait le KV cache A40 (`99.95%`, `6` préemptions, `46.2 GiB`), d'où le plafond `160`.
+- **`mtp_tokens = 3` + `max_num_seqs = 160` (défaut dans `server.toml`) :** meilleure qualité globale (`403p` micro-CER `0.0613`, `avg_iou=0.8154`, `civil=714/720`, `ASE COMPLET` `macro_f1=0.9975`, `0` préemption, `< 44 GiB` sur A40 ECC `46 068 MiB`). Sans `pre_prune`, monter jusqu'à `c=256` en `K=3` saturerait le KV cache A40 (`99.95%`, `6` préemptions, `46.2 GiB`), d'où le plafond `160`.
 - **`mtp_tokens = 1` + `max_num_seqs = 256` :** tient largement sur A40 ECC jusqu'à **`c=256`** (`168.8 ppm` @ `c=256`, **`39.7 GiB` pic VRAM**, `0` préemption, `67.4%` KV), avec `403p` CER `0.0660` (`avg_iou=0.8166`).
 
 Pour ajuster localement sans toucher à `server.toml`, créer `server.local.toml` :

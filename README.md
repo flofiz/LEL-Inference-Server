@@ -485,7 +485,7 @@ si l'objectif est la vitesse de transcription complète.
 
 ## Modèle
 
-- **Checkpoint PBD par défaut** : `/home/fizainef/Weights/Qwen3.5-2B-10122026-sft-html-rswa-w512-v3072-pbd-replay-tables-v2` (`Paradoxis/Qwen3.5-2B-10122026-sft-html-rswa-w512-v3072-pbd-replay-tables-v2`, dépôt privé, téléchargeable via `.venv/bin/python scripts/download_weights.py`)
+- **Checkpoint PBD par défaut** : `/home/fizainef/Weights/Qwen3.5-2B-11122026-sft-html-rswa-w512-v3072-pbd-distill27b-10m-ase-tables-v3` (`Paradoxis/Qwen3.5-2B-11122026-sft-html-rswa-w512-v3072-pbd-distill27b-10m-ase-tables-v3`, dépôt privé, téléchargeable via `.venv/bin/python scripts/download_weights.py`)
 - **Sorties disponibles** : TSV converti en polygones ou HTML par fragment.
 
 ### Ancien checkpoint Qwen2.5 (historique)

@@ -1,5 +1,5 @@
 [engine]
-model = "/home/fizainef/Weights/Qwen3.5-2B-10122026-sft-html-rswa-w512-v3072-pbd-replay-tables-v2"
+model = "/home/fizainef/Weights/Qwen3.5-2B-11122026-sft-html-rswa-w512-v3072-pbd-distill27b-10m-ase-tables-v3"
 max_num_seqs = 160
 max_model_len = 24576
 max_num_batched_tokens = 16384
@@ -8,7 +8,7 @@ gpu_memory_utilization = 0.90
 enable_chunked_prefill = true
 limit_mm_per_prompt = { image = 1, video = 0 }
 require_rswa = true
-# Modèle 3K non-pruné : K=3 + max_num_seqs=160 (0 préemption, <44 GiB sur A40 ECC, 0.0627 CER / 0.8177 IoU) ; ou K=1 + max_num_seqs=256 (168.8 ppm, 39.7 GiB pic).
+# Modèle 3K non-pruné (11/12/2026 v3) : K=3 + max_num_seqs=160 (0 préemption, <44 GiB sur A40 ECC, 0.0613 CER / 0.8154 IoU / ASE COMPLET 0.9975 F1) ; ou K=1 + max_num_seqs=256.
 mtp_tokens = 3
 enable_thinking = false
 mm_encoder_attn_backend = "FLASH_ATTN"

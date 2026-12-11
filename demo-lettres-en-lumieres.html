@@ -437,7 +437,10 @@ function portableEvents(file, display) {
     }
 
     async function prepareUploadFile(file) {
-        if (file.size <= 4 * 1024 * 1024 && file.type === "image/jpeg") return file;
+        // Limite relevée temporairement (4 Mio -> 10 Mio) pour éviter un double redimensionnement JPEG
+        // client+serveur sur les doubles pages (ex. ASE ~4.8 Mio).
+        // TODO: penser à vérifier après ré-entraînement avec augmentations multi-échelle si on peut re-baisser cette limite à 4 Mio.
+        if (file.size <= 10 * 1024 * 1024 && file.type === "image/jpeg") return file;
         try {
             const bitmap = typeof createImageBitmap === "function" ? await createImageBitmap(file) : null;
             const width = bitmap ? bitmap.width : 0;
