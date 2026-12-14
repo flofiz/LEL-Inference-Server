@@ -566,7 +566,13 @@ class HTREngine:
         ]
         if stream:
             return StreamingResponse(
-                stream_html_fragments(metadata, pages, outputs, diagnostics=self.benchmark_requested(request)),
+                stream_html_fragments(
+                    metadata,
+                    pages,
+                    outputs,
+                    diagnostics=self.benchmark_requested(request),
+                    include_timing=getattr(request, "query_params", {}).get("timing") == "1",
+                ),
                 media_type="application/x-ndjson",
                 headers={
                     "X-Accel-Buffering": "no",

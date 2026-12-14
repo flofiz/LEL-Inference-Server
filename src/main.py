@@ -12,6 +12,7 @@ from ray.serve.config import HTTPOptions
 
 MAINTENANCE_FILE = "/tmp/maintenance"
 DEMO_HTML = Path(__file__).resolve().parents[1] / "demo-lettres-en-lumieres.html"
+DEBUG_HTML = Path(__file__).resolve().parents[1] / "debug-lettres-en-lumieres.html"
 
 app = FastAPI()
 
@@ -85,6 +86,13 @@ class VLLMPredictDeployment:
     async def demo(self) -> FileResponse:
         return FileResponse(
             DEMO_HTML, media_type="text/html",
+            headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.get("/debug", include_in_schema=False)
+    async def debug(self) -> FileResponse:
+        return FileResponse(
+            DEBUG_HTML, media_type="text/html",
             headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"},
         )
 

@@ -44,6 +44,7 @@
         gap: 4px 10px; padding: 5px 10px; font-size: 13px; }
     .viewing .selection { gap: 8px; }
     .viewing #filename { max-width: min(30vw, 280px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .queue-stats { font-size: 12px; color: #40556d; font-variant-numeric: tabular-nums; white-space: nowrap; }
     .viewing .status { margin-left: auto; }
     .viewing button, .viewing a.action { padding: 4px 8px; }
     @media (max-width: 630px) { .workspace { grid-template-columns: 1fr; } }
@@ -65,6 +66,7 @@
         <a class="action" id="save" hidden>Télécharger l’aperçu</a>
         <a class="action" id="online" href="https://lel.cotedor.fr/demo" hidden>Ouvrir la démo en ligne</a>
     </div>
+    <div id="queue-stats" class="queue-stats" hidden></div>
     <div id="status" class="status" role="status" aria-live="polite">JPEG, PNG ou WebP. Les images choisies seront envoyées à lel.cotedor.fr.</div>
 </section>
 <div class="documents" id="documents" hidden>
@@ -224,6 +226,7 @@ function portableEvents(file, display) {
     const closeSelected = document.querySelector("#close-selected");
     const filename = document.querySelector("#filename");
     const status = document.querySelector("#status");
+    const queueStats = document.querySelector("#queue-stats");
     const save = document.querySelector("#save");
     if (location.protocol === "file:") document.querySelector("#online").hidden = false;
     const mimeByExtension = {jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp"};
@@ -242,6 +245,32 @@ function portableEvents(file, display) {
     let downloadUrl;
     let downloadable;
     let running = 0;
+    let batchStartedAt = null;
+    let lastCompletedAt = null;
+
+    function updateQueueStats() {
+        if (!jobs.size) {
+            queueStats.hidden = true;
+            batchStartedAt = null;
+            lastCompletedAt = null;
+            return;
+        }
+        let waitingCount = 0, uploadingCount = 0, processingCount = 0, donePages = 0;
+        for (const job of jobs) {
+            if (job.stage === "waiting") waitingCount++;
+            else if (job.stage === "uploading") uploadingCount++;
+            else if (job.stage === "processing") processingCount++;
+            else if (job.stage === "done") donePages += Math.max(1, job.pages.size);
+        }
+        const active = waitingCount + uploadingCount + processingCount > 0;
+        const endAt = active ? performance.now() : (lastCompletedAt || performance.now());
+        const elapsedMs = batchStartedAt !== null ? endAt - batchStartedAt : 0;
+        const rate = (donePages > 0 && elapsedMs > 1000)
+            ? `${(donePages / (elapsedMs / 60000)).toFixed(1)} p/min`
+            : "— p/min";
+        queueStats.hidden = false;
+        queueStats.textContent = `En attente : ${waitingCount} · En envoi : ${uploadingCount} · En traitement : ${processingCount} · Débit : ${rate}`;
+    }
 
     function message(text, error = false) {
         status.textContent = text;
@@ -282,6 +311,7 @@ function portableEvents(file, display) {
         } else save.removeAttribute("href");
         message(selected?.label || "JPEG, PNG ou WebP. Les images choisies seront envoyées à lel.cotedor.fr.",
             selected?.error);
+        updateQueueStats();
     }
 
     function mountViewer(job) {
@@ -323,7 +353,8 @@ function portableEvents(file, display) {
                 rejected = true;
                 continue;
             }
-            const job = {file, mime: mimeByExtension[ext], label: "En attente", started: false, pages: new Map(),
+            if (batchStartedAt === null) batchStartedAt = performance.now();
+            const job = {file, mime: mimeByExtension[ext], label: "En attente", stage: "waiting", started: false, pages: new Map(),
                 controller: new AbortController(), thumbUrl: URL.createObjectURL(file)};
             const row = job.row = document.createElement("div");
             row.className = "tab-row";
@@ -673,11 +704,14 @@ function portableEvents(file, display) {
         let metadataAt = null;
         let phase = "File d'envoi";
         const elapsed = (from = started) => Math.floor((performance.now() - from) / 1000);
-        const pending = () => state(
-            metadataAt === null
-                ? `${phase} · ${elapsed()} s`
-                : `Transcription · ${elapsed(metadataAt)} s (total ${elapsed()} s)`
-        );
+        const pending = () => {
+            state(
+                metadataAt === null
+                    ? `${phase} · ${elapsed()} s`
+                    : `Transcription · ${elapsed(metadataAt)} s (total ${elapsed()} s)`
+            );
+            updateQueueStats();
+        };
         pending();
         const timer = setInterval(pending, 1000);
         try {
@@ -692,6 +726,7 @@ function portableEvents(file, display) {
             pending();
             await acquireUploadSlot(signal);
             try {
+                job.stage = "uploading";
                 phase = "Envoi";
                 pending();
                 response = portable ? await openPortableTranscription(uploadFile, signal)
@@ -704,6 +739,8 @@ function portableEvents(file, display) {
                 releaseUploadSlot();
                 pump();
             }
+            job.stage = "processing";
+            updateQueueStats();
             if (!response.ok) throw new Error(await response.text() || `Erreur HTTP ${response.status}`);
             let complete = false;
             async function display(item) {
@@ -717,12 +754,15 @@ function portableEvents(file, display) {
                     if (job.frameReady) job.frame.contentWindow.postMessage(item, "*");
                 } else if (item.type === "complete") {
                     complete = true;
+                    job.stage = "done";
+                    lastCompletedAt = performance.now();
                     clearInterval(timer);
                     job.exportHtml = item.html;
                     job.preview = null;
                     const totalS = elapsed();
                     const modelNote = metadataAt !== null ? ` · modèle ${elapsed(metadataAt)} s` : "";
                     state(item.hasErrors ? "Transcription partielle" : `Terminée · ${totalS} s${modelNote}`, item.hasErrors);
+                    updateQueueStats();
                 } else if (item.type === "error") {
                     throw new Error(item.message);
                 }
@@ -730,7 +770,10 @@ function portableEvents(file, display) {
             await readEvents(response, portable ? portableEvents(uploadFile, display) : display);
             if (!complete) throw new Error("Le flux de transcription a été interrompu.");
         } catch (error) {
+            job.stage = "error";
+            lastCompletedAt = performance.now();
             state(error.message || "La transcription a échoué.", true);
+            updateQueueStats();
         } finally {
             clearInterval(timer);
         }

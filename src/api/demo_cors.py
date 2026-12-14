@@ -39,6 +39,7 @@ class PortableDemoCors:
                 _append_vary_origin(headers)
                 if req_origin == b"null":
                     headers.append((b"access-control-allow-origin", b"null"))
+                headers.append((b"access-control-expose-headers", b"Server-Timing"))
                 message = {**message, "headers": headers}
             await send(message)
 

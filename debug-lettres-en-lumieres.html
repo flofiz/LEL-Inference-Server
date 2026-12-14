@@ -1,0 +1,868 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self' https://lel.cotedor.fr; worker-src blob:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'">
+<title>Lettres en Lumières · Debug &amp; Profiling</title>
+<style>
+    :root {
+        --bg: #0f1722;
+        --panel: #16202e;
+        --panel-2: #1d2a3b;
+        --border: #2a3a50;
+        --text: #e6edf5;
+        --muted: #93a6be;
+        --accent: #38bdf8;
+        --c-prep-client: #a78bfa;
+        --c-queue-upload: #94a3b8;
+        --c-upload: #38bdf8;
+        --c-prep-server: #fbbf24;
+        --c-queue-vllm: #fb923c;
+        --c-prefill: #f43f5e;
+        --c-decode: #34d399;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 system-ui, -apple-system, sans-serif; }
+    header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; background: var(--panel); border-bottom: 1px solid var(--border); }
+    header h1 { margin: 0; font-size: 18px; }
+    header p { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    label.ctrl { display: inline-flex; align-items: center; gap: 6px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; padding: 5px 9px; font-size: 12px; }
+    select, button { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font: inherit; cursor: pointer; }
+    button:hover:not(:disabled) { border-color: var(--accent); }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    button.primary { background: #0284c7; border-color: #0ea5e9; font-weight: 600; }
+    main { padding: 16px 20px; display: grid; gap: 16px; }
+    #drop { border: 2px dashed var(--border); border-radius: 10px; padding: 16px; text-align: center; background: var(--panel); transition: border-color .15s, background .15s; }
+    #drop.drag { border-color: var(--accent); background: #13283d; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px; }
+    .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+    .kpi .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+    .kpi .val { font-size: 20px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .kpi .sub { color: var(--muted); font-size: 11px; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+    .card h2 { margin: 0 0 10px; font-size: 14px; display: flex; justify-content: space-between; align-items: center; }
+    .bar-wrap { height: 22px; border-radius: 6px; overflow: hidden; display: flex; background: var(--panel-2); border: 1px solid var(--border); margin-bottom: 10px; }
+    .bar-seg { height: 100%; min-width: 2px; transition: width .2s; }
+    .legend { display: flex; flex-wrap: wrap; gap: 10px 16px; font-size: 12px; }
+    .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+    .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+    th, td { padding: 7px 8px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+    th:first-child, td:first-child, th.left, td.left { text-align: left; }
+    th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--panel); }
+    tr:hover td { background: rgba(56, 189, 248, .05); }
+    .mini-bar { width: 130px; height: 10px; border-radius: 3px; overflow: hidden; display: flex; background: var(--panel-2); }
+    .badge { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; background: var(--panel-2); border: 1px solid var(--border); }
+    .badge.ok { border-color: #10b981; color: #6ee7b7; }
+    .badge.err { border-color: #f43f5e; color: #fda4af; }
+    .badge.run { border-color: #38bdf8; color: #7dd3fc; }
+    #log { max-height: 220px; overflow: auto; font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; background: #0b111a; border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; color: #cbd5e1; }
+    .log-err { color: #fda4af; }
+    .log-ok { color: #6ee7b7; }
+    .muted { color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+    <div>
+        <h1>Lettres en Lumières · Debug Pipeline &amp; Latences</h1>
+        <p id="env-info">Détection matériel…</p>
+    </div>
+    <div class="controls">
+        <label class="ctrl" title="Nombre d'uploads HTTP simultanés">
+            Uploads parallèles
+            <select id="upload-limit">
+                <option value="1">1 (séquentiel)</option>
+                <option value="2" selected>2 (recommandé)</option>
+                <option value="4">4</option>
+                <option value="6">6</option>
+            </select>
+        </label>
+        <label class="ctrl" title="Nombre d'images préparées d'avance en arrière-plan">
+            Avance prépa
+            <select id="prep-lookahead">
+                <option value="0">0</option>
+                <option value="3">3</option>
+                <option value="5" selected>5</option>
+                <option value="8">8</option>
+            </select>
+        </label>
+        <label class="ctrl">
+            <input id="client-opt" type="checkbox" checked>
+            Compression + resize client
+        </label>
+        <button id="export-csv" type="button" disabled>CSV</button>
+        <button id="export-json" type="button" disabled>JSON</button>
+        <button id="clear-btn" type="button">Réinitialiser</button>
+    </div>
+</header>
+
+<main>
+    <div id="drop">
+        <strong>Déposez des images ici pour profiler le pipeline complet</strong>
+        <span class="muted"> · </span>
+        <input id="file" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden>
+        <button id="choose" class="primary" type="button">Choisir des images</button>
+    </div>
+
+    <section class="kpis" aria-label="Résumé global">
+        <div class="kpi">
+            <div class="label">Progression</div>
+            <div class="val" id="kpi-progress">0 / 0</div>
+            <div class="sub" id="kpi-pages">0 pages (crops) · 0 erreurs</div>
+        </div>
+        <div class="kpi">
+            <div class="label">Débit réel</div>
+            <div class="val" id="kpi-ipm">— img/min</div>
+            <div class="sub" id="kpi-ppm">— pages/min · — tok/s</div>
+        </div>
+        <div class="kpi">
+            <div class="label">Temps total (wall-clock)</div>
+            <div class="val" id="kpi-wall">—</div>
+            <div class="sub" id="kpi-avg">Moy. par image : —</div>
+        </div>
+        <div class="kpi">
+            <div class="label">Poids transféré</div>
+            <div class="val" id="kpi-bytes">0 Mio</div>
+            <div class="sub" id="kpi-ratio">Original : 0 Mio</div>
+        </div>
+        <div class="kpi">
+            <div class="label">Goulot dominant</div>
+            <div class="val" id="kpi-bottleneck">—</div>
+            <div class="sub" id="kpi-bottleneck-pct">En attente de mesures</div>
+        </div>
+    </section>
+
+    <section class="card">
+        <h2>
+            <span>Répartition du temps total par phase (somme sur toutes les pages)</span>
+            <span class="muted" id="phase-sum-label">0.00 s cumulés</span>
+        </h2>
+        <div class="bar-wrap" id="global-bar"></div>
+        <div class="legend" id="global-legend"></div>
+        <div class="table-wrap" style="margin-top:10px">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Phase</th>
+                        <th>Total cumulé</th>
+                        <th>Moyenne / page</th>
+                        <th>Part</th>
+                        <th>Note</th>
+                    </tr>
+                </thead>
+                <tbody id="phase-summary-body"></tbody>
+            </table>
+        </div>
+    </section>
+
+    <section class="card">
+        <h2>
+            <span>Détail par page (crop)</span>
+            <span class="muted">Temps en ms (&lt; 1 s) ou s</span>
+        </h2>
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Image / Page</th>
+                        <th class="left">Statut</th>
+                        <th>Poids (orig → env.)</th>
+                        <th>Dim. (orig → env.)</th>
+                        <th>Pré-trait. client</th>
+                        <th>File d'envoi</th>
+                        <th>Envoi réseau</th>
+                        <th>Pré-trait. serveur</th>
+                        <th>File vLLM</th>
+                        <th>Préfill GPU</th>
+                        <th>Génération GPU</th>
+                        <th>Total page</th>
+                        <th>Tokens (in/out)</th>
+                        <th>Débit gen.</th>
+                        <th>Profil</th>
+                    </tr>
+                </thead>
+                <tbody id="pages-body"></tbody>
+            </table>
+        </div>
+    </section>
+
+    <section class="card">
+        <h2>
+            <span>Journal d'événements en direct</span>
+            <button id="clear-log" type="button">Vider log</button>
+        </h2>
+        <div id="log"></div>
+    </section>
+</main>
+
+<script>
+(() => {
+    const publicStream = "https://lel.cotedor.fr/transcribe/html/stream";
+    const endpointBase = location.origin === new URL(publicStream).origin ? new URL(publicStream).pathname : publicStream;
+    const patchSize = 32;
+    const maxPatches = 3072;
+    const qwen3kCropPixels = maxPatches * patchSize * patchSize;
+    const parallelLimit = 128;
+    const prepPoolSize = Math.min(4, Math.max(2, (navigator.hardwareConcurrency || 4) - 1));
+    const mimeByExtension = {jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp"};
+
+    const PHASES = [
+        {key: "clientPrepMs", label: "Pré-trait. client", color: "var(--c-prep-client)", note: "Décodage + resize + JPEG (Workers)"},
+        {key: "uploadQueueMs", label: "File d'envoi", color: "var(--c-queue-upload)", note: "Attente d'un slot réseau"},
+        {key: "networkUploadMs", label: "Envoi réseau", color: "var(--c-upload)", note: "Transfert HTTP montant (hors pré-trait. serveur)"},
+        {key: "serverPrepMs", label: "Pré-trait. serveur", color: "var(--c-prep-server)", note: "htr_preprocess (cut + LANCZOS + render)"},
+        {key: "vllmQueueMs", label: "File vLLM", color: "var(--c-queue-vllm)", note: "queued_ts → scheduled_ts"},
+        {key: "prefillMs", label: "Préfill GPU", color: "var(--c-prefill)", note: "scheduled_ts → first_token_ts"},
+        {key: "decodeMs", label: "Génération GPU", color: "var(--c-decode)", note: "first_token_ts → last_token_ts"},
+    ];
+
+    const el = {
+        envInfo: document.querySelector("#env-info"),
+        uploadLimit: document.querySelector("#upload-limit"),
+        prepLookahead: document.querySelector("#prep-lookahead"),
+        clientOpt: document.querySelector("#client-opt"),
+        exportCsv: document.querySelector("#export-csv"),
+        exportJson: document.querySelector("#export-json"),
+        clearBtn: document.querySelector("#clear-btn"),
+        drop: document.querySelector("#drop"),
+        file: document.querySelector("#file"),
+        choose: document.querySelector("#choose"),
+        kpiProgress: document.querySelector("#kpi-progress"),
+        kpiPages: document.querySelector("#kpi-pages"),
+        kpiIpm: document.querySelector("#kpi-ipm"),
+        kpiPpm: document.querySelector("#kpi-ppm"),
+        kpiWall: document.querySelector("#kpi-wall"),
+        kpiAvg: document.querySelector("#kpi-avg"),
+        kpiBytes: document.querySelector("#kpi-bytes"),
+        kpiRatio: document.querySelector("#kpi-ratio"),
+        kpiBottleneck: document.querySelector("#kpi-bottleneck"),
+        kpiBottleneckPct: document.querySelector("#kpi-bottleneck-pct"),
+        phaseSumLabel: document.querySelector("#phase-sum-label"),
+        globalBar: document.querySelector("#global-bar"),
+        globalLegend: document.querySelector("#global-legend"),
+        phaseSummaryBody: document.querySelector("#phase-summary-body"),
+        pagesBody: document.querySelector("#pages-body"),
+        log: document.querySelector("#log"),
+        clearLog: document.querySelector("#clear-log"),
+    };
+
+    const jobs = new Set();
+    let batchStartMs = null;
+    let lastDoneMs = null;
+    let running = 0;
+    let uploadsInFlight = 0;
+    const uploadQueue = [];
+    let jobSeq = 0;
+
+    function fmtMs(ms) {
+        if (ms == null || Number.isNaN(ms)) return "—";
+        if (ms < 1000) return `${Math.round(ms)} ms`;
+        return `${(ms / 1000).toFixed(2)} s`;
+    }
+    function fmtBytes(bytes) {
+        if (bytes == null) return "—";
+        if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} Kio`;
+        return `${(bytes / (1024 * 1024)).toFixed(2)} Mio`;
+    }
+    function addLog(msg, cls = "") {
+        const line = document.createElement("div");
+        const ts = new Date().toLocaleTimeString("fr-FR", {hour12: false, fractionalSecondDigits: 2});
+        line.className = cls;
+        line.textContent = `[${ts}] ${msg}`;
+        el.log.append(line);
+        el.log.scrollTop = el.log.scrollHeight;
+    }
+
+    function computeTargetSize(width, height) {
+        const isDouble = width > height;
+        if (isDouble) {
+            const budget = qwen3kCropPixels * (2 / 1.03);
+            if (width * height <= budget * 1.15) {
+                return {targetW: width, targetH: height, needsResize: false};
+            }
+            const scale = Math.sqrt(budget / (width * height));
+            return {
+                targetW: Math.max(1, Math.round(width * scale)),
+                targetH: Math.max(1, Math.round(height * scale)),
+                needsResize: true,
+            };
+        }
+        const overBudget = width * height > qwen3kCropPixels;
+        const scale = overBudget ? Math.sqrt(qwen3kCropPixels / (width * height)) : 1;
+        let gridW = Math.max(1, Math.floor(width * scale / patchSize));
+        let gridH = Math.max(1, Math.floor(height * scale / patchSize));
+        if (gridW * gridH > maxPatches) {
+            if (gridW >= gridH) gridW = Math.floor(maxPatches / gridH);
+            else gridH = Math.floor(maxPatches / gridW);
+        }
+        return {
+            targetW: width >= patchSize ? gridW * patchSize : width,
+            targetH: height >= patchSize ? gridH * patchSize : height,
+            needsResize: overBudget,
+        };
+    }
+
+    const prepPool = (() => {
+        if (typeof Worker === "undefined" || typeof OffscreenCanvas === "undefined" || typeof createImageBitmap !== "function") {
+            return null;
+        }
+        const workerSource = `
+            const patchSize = ${patchSize};
+            const maxPatches = ${maxPatches};
+            const qwen3kCropPixels = ${qwen3kCropPixels};
+            ${computeTargetSize.toString()}
+            self.onmessage = async ({data: {id, file, optimize}}) => {
+                try {
+                    const bitmap = await createImageBitmap(file);
+                    const origW = bitmap.width, origH = bitmap.height;
+                    if (!optimize || !origW || !origH) {
+                        bitmap.close();
+                        self.postMessage({id, keepOriginal: true, origW, origH, sentW: origW, sentH: origH});
+                        return;
+                    }
+                    const {targetW, targetH, needsResize} = computeTargetSize(origW, origH);
+                    const skipJpeg = file.type === "image/jpeg" && !needsResize && file.size <= 6 * 1024 * 1024;
+                    const skipLossless = file.type !== "image/jpeg" && !needsResize && file.size <= 512 * 1024;
+                    if (skipJpeg || skipLossless) {
+                        bitmap.close();
+                        self.postMessage({id, keepOriginal: true, origW, origH, sentW: origW, sentH: origH});
+                        return;
+                    }
+                    const canvas = new OffscreenCanvas(targetW, targetH);
+                    canvas.getContext("2d").drawImage(bitmap, 0, 0, targetW, targetH);
+                    bitmap.close();
+                    const blob = await canvas.convertToBlob({type: "image/jpeg", quality: 0.90});
+                    if (!blob || (!needsResize && blob.size >= file.size * 0.90) || (needsResize && blob.size >= file.size)) {
+                        self.postMessage({id, keepOriginal: true, origW, origH, sentW: origW, sentH: origH});
+                        return;
+                    }
+                    self.postMessage({id, blob, origW, origH, sentW: targetW, sentH: targetH});
+                } catch {
+                    self.postMessage({id, keepOriginal: true, origW: 0, origH: 0, sentW: 0, sentH: 0});
+                }
+            };
+        `;
+        try {
+            const url = URL.createObjectURL(new Blob([workerSource], {type: "application/javascript"}));
+            const workers = Array.from({length: prepPoolSize}, () => ({worker: new Worker(url), busy: false, pending: null}));
+            URL.revokeObjectURL(url);
+            const queue = [];
+            let nextId = 1;
+            function dispatch() {
+                for (const slot of workers) {
+                    if (slot.busy || !queue.length) continue;
+                    const item = queue.shift();
+                    item.cleanup?.();
+                    if (item.signal?.aborted) { item.reject(item.signal.reason); continue; }
+                    slot.busy = true;
+                    slot.pending = item;
+                    slot.worker.postMessage({id: item.id, file: item.file, optimize: item.optimize});
+                }
+            }
+            for (const slot of workers) {
+                slot.worker.onmessage = ({data}) => {
+                    const item = slot.pending;
+                    slot.pending = null;
+                    slot.busy = false;
+                    if (item) {
+                        const outFile = (data.keepOriginal || !data.blob)
+                            ? item.file
+                            : new File([data.blob], item.file.name.replace(/\.[^.]+$/, "") + ".jpg", {type: "image/jpeg"});
+                        item.resolve({file: outFile, origW: data.origW, origH: data.origH, sentW: data.sentW, sentH: data.sentH});
+                    }
+                    dispatch();
+                };
+                slot.worker.onerror = () => {
+                    const item = slot.pending;
+                    slot.pending = null;
+                    slot.busy = false;
+                    if (item) item.resolve({file: item.file, origW: 0, origH: 0, sentW: 0, sentH: 0});
+                    dispatch();
+                };
+            }
+            return {
+                run(file, optimize, signal) {
+                    if (signal?.aborted) return Promise.reject(signal.reason);
+                    return new Promise((resolve, reject) => {
+                        const item = {id: nextId++, file, optimize, signal, resolve, reject, cleanup: null};
+                        if (signal) {
+                            const onAbort = () => {
+                                const idx = queue.indexOf(item);
+                                if (idx !== -1) { queue.splice(idx, 1); reject(signal.reason); }
+                            };
+                            signal.addEventListener("abort", onAbort, {once: true});
+                            item.cleanup = () => signal.removeEventListener("abort", onAbort);
+                        }
+                        queue.push(item);
+                        dispatch();
+                    });
+                },
+            };
+        } catch {
+            return null;
+        }
+    })();
+
+    el.envInfo.textContent = `Cœurs CPU détectés : ${navigator.hardwareConcurrency || "?"} · Pool préparation : ${prepPoolSize} ${prepPool ? "Web Workers (OffscreenCanvas)" : "threads fallback"} · Endpoint : ${endpointBase}?timing=1`;
+
+    async function fallbackPrep(file, optimize) {
+        try {
+            const bitmap = await createImageBitmap(file);
+            const origW = bitmap.width, origH = bitmap.height;
+            if (!optimize || !origW || !origH) {
+                bitmap.close();
+                return {file, origW, origH, sentW: origW, sentH: origH};
+            }
+            const {targetW, targetH, needsResize} = computeTargetSize(origW, origH);
+            const skipJpeg = file.type === "image/jpeg" && !needsResize && file.size <= 6 * 1024 * 1024;
+            const skipLossless = file.type !== "image/jpeg" && !needsResize && file.size <= 512 * 1024;
+            if (skipJpeg || skipLossless) {
+                bitmap.close();
+                return {file, origW, origH, sentW: origW, sentH: origH};
+            }
+            const canvas = document.createElement("canvas");
+            canvas.width = targetW;
+            canvas.height = targetH;
+            canvas.getContext("2d").drawImage(bitmap, 0, 0, targetW, targetH);
+            bitmap.close();
+            const blob = await new Promise(r => canvas.toBlob(r, "image/jpeg", 0.90));
+            if (!blob || (!needsResize && blob.size >= file.size * 0.90) || (needsResize && blob.size >= file.size)) {
+                return {file, origW, origH, sentW: origW, sentH: origH};
+            }
+            return {
+                file: new File([blob], file.name.replace(/\.[^.]+$/, "") + ".jpg", {type: "image/jpeg"}),
+                origW, origH, sentW: targetW, sentH: targetH,
+            };
+        } catch {
+            return {file, origW: 0, origH: 0, sentW: 0, sentH: 0};
+        }
+    }
+
+    function prepareJob(job) {
+        if (!job.prepPromise) {
+            const optimize = el.clientOpt.checked;
+            job.prepStart = performance.now();
+            const p = prepPool
+                ? prepPool.run(job.file, optimize, job.controller.signal)
+                : fallbackPrep(job.file, optimize);
+            job.prepPromise = p.then(res => {
+                job.clientPrepMs = performance.now() - job.prepStart;
+                job.sentFile = res.file;
+                job.origW = res.origW;
+                job.origH = res.origH;
+                job.sentW = res.sentW;
+                job.sentH = res.sentH;
+                return res;
+            });
+        }
+        return job.prepPromise;
+    }
+
+    function acquireUploadSlot(signal) {
+        if (signal?.aborted) return Promise.reject(signal.reason);
+        const limit = Number(el.uploadLimit.value) || 2;
+        if (uploadsInFlight < limit) {
+            uploadsInFlight++;
+            return Promise.resolve();
+        }
+        return new Promise((resolve, reject) => {
+            const entry = {resolve, reject, cleanup: null};
+            const onAbort = () => {
+                const idx = uploadQueue.indexOf(entry);
+                if (idx !== -1) uploadQueue.splice(idx, 1);
+                reject(signal.reason);
+            };
+            if (signal) {
+                signal.addEventListener("abort", onAbort, {once: true});
+                entry.cleanup = () => signal.removeEventListener("abort", onAbort);
+            }
+            uploadQueue.push(entry);
+        });
+    }
+
+    function releaseUploadSlot() {
+        const limit = Number(el.uploadLimit.value) || 2;
+        while (uploadQueue.length && uploadsInFlight <= limit) {
+            const next = uploadQueue.shift();
+            next.cleanup?.();
+            next.resolve();
+            return;
+        }
+        uploadsInFlight = Math.max(0, uploadsInFlight - 1);
+    }
+
+    function parseServerTiming(headerValue) {
+        const out = {htr_preprocess: null, htr_read: null};
+        if (!headerValue) return out;
+        for (const part of headerValue.split(",")) {
+            const nameMatch = part.match(/^\s*([a-zA-Z0-9_]+)/);
+            const durMatch = part.match(/;\s*dur=([\d.]+)/);
+            if (nameMatch && durMatch && Object.hasOwn(out, nameMatch[1])) {
+                out[nameMatch[1]] = Number(durMatch[1]);
+            }
+        }
+        return out;
+    }
+
+    async function processJob(job) {
+        const signal = job.controller.signal;
+        try {
+            job.status = "Préparation";
+            render();
+            await prepareJob(job);
+            signal.throwIfAborted();
+
+            job.status = "File d'envoi";
+            render();
+            const qStart = performance.now();
+            await acquireUploadSlot(signal);
+            job.uploadQueueMs = performance.now() - qStart;
+
+            let response;
+            const uploadStart = performance.now();
+            try {
+                job.status = "Envoi";
+                render();
+                const form = new FormData();
+                form.append("image", job.sentFile);
+                addLog(`#${job.id} ${job.file.name} : envoi (${fmtBytes(job.sentFile.size)})`);
+                response = await fetch(`${endpointBase}?timing=1`, {
+                    method: "POST", body: form, credentials: "omit", signal,
+                });
+            } finally {
+                job.uploaded = true;
+                releaseUploadSlot();
+                pump();
+            }
+
+            const headersMs = performance.now() - uploadStart;
+            const st = parseServerTiming(response.headers.get("Server-Timing"));
+            job.serverPrepMs = st.htr_preprocess;
+            job.serverReadMs = st.htr_read;
+            const serverOverhead = (st.htr_preprocess || 0) + (st.htr_read || 0);
+            job.networkUploadMs = Math.max(0, headersMs - serverOverhead);
+
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status}`);
+            }
+
+            job.status = "Streaming";
+            render();
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let pending = "";
+            try {
+                while (true) {
+                    const {value, done} = await reader.read();
+                    if (value) pending += decoder.decode(value, {stream: true});
+                    const lines = pending.split("\n");
+                    pending = lines.pop();
+                    for (const line of lines) {
+                        if (line.trim()) handleEvent(job, JSON.parse(line));
+                    }
+                    if (done) break;
+                }
+                if (pending.trim()) handleEvent(job, JSON.parse(pending));
+            } finally {
+                await reader.cancel().catch(() => {});
+                reader.releaseLock();
+            }
+
+            job.status = job.pages.some(p => p.finishReason === "error") ? "Partiel" : "Terminée";
+            lastDoneMs = performance.now();
+            addLog(`#${job.id} ${job.file.name} : ${job.status} (${job.pages.length} page(s))`, "log-ok");
+        } catch (err) {
+            job.status = "Erreur";
+            job.error = err.message || "Erreur";
+            lastDoneMs = performance.now();
+            addLog(`#${job.id} ${job.file.name} : ERREUR (${job.error})`, "log-err");
+        } finally {
+            render();
+        }
+    }
+
+    function handleEvent(job, ev) {
+        if (ev.type === "metadata") {
+            if (!job.origW) { job.origW = ev.imageWidth; job.origH = ev.imageHeight; }
+            job.pages = ev.pages.map((p, idx) => ({
+                pageIndex: idx,
+                width: p.width,
+                height: p.height,
+                firstDeltaAt: null,
+                finishReason: null,
+                timing: null,
+            }));
+            render();
+        } else if (ev.type === "delta") {
+            const page = job.pages[ev.pageIndex];
+            if (page && page.firstDeltaAt === null) {
+                page.firstDeltaAt = performance.now();
+            }
+        } else if (ev.type === "done" || ev.type === "error") {
+            const page = job.pages[ev.pageIndex];
+            if (page) {
+                page.finishReason = ev.type === "error" ? "error" : ev.finishReason;
+                page.timing = ev.timing || null;
+                render();
+            }
+        }
+    }
+
+    function pump() {
+        for (const job of jobs) {
+            if (running >= parallelLimit) break;
+            if (job.started) continue;
+            job.started = true;
+            running++;
+            processJob(job).finally(() => { running--; pump(); });
+        }
+        const limit = Number(el.uploadLimit.value) || 2;
+        const lookahead = Number(el.prepLookahead.value) || 0;
+        let ahead = 0;
+        for (const job of jobs) {
+            if (job.uploaded || job.controller.signal.aborted) continue;
+            if (ahead >= limit + lookahead) break;
+            prepareJob(job);
+            ahead++;
+        }
+    }
+
+    function addFiles(files) {
+        const accepted = [];
+        for (const file of files) {
+            const ext = file.name.split(".").pop().toLowerCase();
+            if (!Object.hasOwn(mimeByExtension, ext) || !file.size || file.size > 30 * 1024 * 1024) continue;
+            if (batchStartMs === null) batchStartMs = performance.now();
+            const job = {
+                id: ++jobSeq,
+                file,
+                sentFile: file,
+                origW: 0, origH: 0, sentW: 0, sentH: 0,
+                status: "En file",
+                error: null,
+                started: false,
+                uploaded: false,
+                controller: new AbortController(),
+                prepPromise: null,
+                clientPrepMs: null,
+                uploadQueueMs: null,
+                networkUploadMs: null,
+                serverPrepMs: null,
+                serverReadMs: null,
+                pages: [],
+            };
+            jobs.add(job);
+            accepted.push(job);
+        }
+        if (accepted.length) {
+            addLog(`${accepted.length} image(s) ajoutée(s) au lot.`);
+            render();
+            pump();
+        }
+    }
+
+    function collectRows() {
+        const rows = [];
+        for (const job of jobs) {
+            const pages = job.pages.length ? job.pages : [{pageIndex: 0, timing: null, finishReason: job.error ? "error" : null}];
+            for (const p of pages) {
+                const t = p.timing || {};
+                const vllmQueueMs = t.queue_s != null ? t.queue_s * 1000 : null;
+                const prefillMs = t.prefill_s != null ? t.prefill_s * 1000 : null;
+                const decodeMs = t.decode_s != null ? t.decode_s * 1000 : null;
+                const parts = [job.clientPrepMs, job.uploadQueueMs, job.networkUploadMs, job.serverPrepMs, vllmQueueMs, prefillMs, decodeMs];
+                const totalPageMs = parts.some(v => v != null) ? parts.reduce((a, b) => a + (b || 0), 0) : null;
+                rows.push({
+                    jobId: job.id,
+                    filename: job.file.name,
+                    pageLabel: pages.length > 1 ? `p.${p.pageIndex + 1}/${pages.length}` : "p.1",
+                    status: p.finishReason || job.status,
+                    origBytes: job.file.size,
+                    sentBytes: job.sentFile?.size ?? job.file.size,
+                    origDim: job.origW ? `${job.origW}×${job.origH}` : "—",
+                    sentDim: job.sentW ? `${job.sentW}×${job.sentH}` : "—",
+                    clientPrepMs: job.clientPrepMs,
+                    uploadQueueMs: job.uploadQueueMs,
+                    networkUploadMs: job.networkUploadMs,
+                    serverPrepMs: job.serverPrepMs,
+                    serverReadMs: job.serverReadMs,
+                    vllmQueueMs,
+                    prefillMs,
+                    decodeMs,
+                    totalPageMs,
+                    promptTokens: t.prompt_tokens ?? null,
+                    generatedTokens: t.generated_tokens ?? null,
+                    preemptions: t.preemptions ?? null,
+                    tokPerSec: (t.generated_tokens && t.decode_s > 0) ? (t.generated_tokens / t.decode_s) : null,
+                });
+            }
+        }
+        return rows;
+    }
+
+    function render() {
+        const jobList = [...jobs];
+        const doneJobs = jobList.filter(j => j.status === "Terminée" || j.status === "Partiel");
+        const errJobs = jobList.filter(j => j.status === "Erreur");
+        const rows = collectRows();
+        const donePages = rows.filter(r => r.status === "stop" || r.status === "length");
+
+        el.kpiProgress.textContent = `${doneJobs.length} / ${jobList.length}`;
+        el.kpiPages.textContent = `${rows.length} pages (crops) · ${errJobs.length} erreurs`;
+
+        const origSum = jobList.reduce((s, j) => s + j.file.size, 0);
+        const sentSum = jobList.reduce((s, j) => s + (j.sentFile?.size ?? j.file.size), 0);
+        el.kpiBytes.textContent = fmtBytes(sentSum);
+        const savedPct = origSum > 0 ? Math.round((1 - sentSum / origSum) * 100) : 0;
+        el.kpiRatio.textContent = `Original : ${fmtBytes(origSum)} (${savedPct >= 0 ? `-${savedPct}%` : `+${-savedPct}%`})`;
+
+        const wallMs = batchStartMs !== null ? ((doneJobs.length + errJobs.length === jobList.length && lastDoneMs) ? lastDoneMs : performance.now()) - batchStartMs : 0;
+        el.kpiWall.textContent = batchStartMs !== null ? fmtMs(wallMs) : "—";
+        el.kpiAvg.textContent = doneJobs.length ? `Moy. wall : ${fmtMs(wallMs / doneJobs.length)}` : "Moy. wall : —";
+
+        if (wallMs > 500 && doneJobs.length > 0) {
+            const mins = wallMs / 60000;
+            el.kpiIpm.textContent = `${(doneJobs.length / mins).toFixed(1)} img/min`;
+            const totalTok = rows.reduce((s, r) => s + (r.generatedTokens || 0), 0);
+            const totalDecodeS = rows.reduce((s, r) => s + (r.decodeMs || 0), 0) / 1000;
+            el.kpiPpm.textContent = `${(donePages.length / mins).toFixed(1)} pages/min · ${totalDecodeS > 0 ? Math.round(totalTok / totalDecodeS) : "—"} tok/s`;
+        } else {
+            el.kpiIpm.textContent = "— img/min";
+            el.kpiPpm.textContent = "— pages/min · — tok/s";
+        }
+
+        const phaseTotals = Object.fromEntries(PHASES.map(p => [p.key, 0]));
+        const phaseCounts = Object.fromEntries(PHASES.map(p => [p.key, 0]));
+        for (const r of rows) {
+            for (const p of PHASES) {
+                if (r[p.key] != null) {
+                    phaseTotals[p.key] += r[p.key];
+                    phaseCounts[p.key]++;
+                }
+            }
+        }
+        const grandTotal = Object.values(phaseTotals).reduce((a, b) => a + b, 0);
+        el.phaseSumLabel.textContent = `${(grandTotal / 1000).toFixed(2)} s cumulés`;
+
+        let topPhase = null;
+        for (const p of PHASES) {
+            if (!topPhase || phaseTotals[p.key] > phaseTotals[topPhase.key]) topPhase = p;
+        }
+        if (grandTotal > 0 && topPhase) {
+            el.kpiBottleneck.textContent = topPhase.label;
+            el.kpiBottleneckPct.textContent = `${((phaseTotals[topPhase.key] / grandTotal) * 100).toFixed(1)} % du temps cumulé`;
+        } else {
+            el.kpiBottleneck.textContent = "—";
+            el.kpiBottleneckPct.textContent = "En attente de mesures";
+        }
+
+        el.globalBar.innerHTML = "";
+        el.globalLegend.innerHTML = "";
+        el.phaseSummaryBody.innerHTML = "";
+        for (const p of PHASES) {
+            const tot = phaseTotals[p.key];
+            const pct = grandTotal > 0 ? (tot / grandTotal) * 100 : 0;
+            if (pct > 0) {
+                const seg = document.createElement("div");
+                seg.className = "bar-seg";
+                seg.style.width = `${pct}%`;
+                seg.style.background = p.color;
+                seg.title = `${p.label}: ${fmtMs(tot)} (${pct.toFixed(1)}%)`;
+                el.globalBar.append(seg);
+            }
+            const leg = document.createElement("span");
+            leg.className = "legend-item";
+            leg.innerHTML = `<span class="swatch" style="background:${p.color}"></span>${p.label}`;
+            el.globalLegend.append(leg);
+
+            const tr = document.createElement("tr");
+            const avg = phaseCounts[p.key] ? tot / phaseCounts[p.key] : null;
+            tr.innerHTML = `
+                <td><span class="swatch" style="background:${p.color};margin-right:6px"></span>${p.label}</td>
+                <td>${fmtMs(tot)}</td>
+                <td>${fmtMs(avg)}</td>
+                <td>${pct.toFixed(1)} %</td>
+                <td class="left muted">${p.note}</td>
+            `;
+            el.phaseSummaryBody.append(tr);
+        }
+
+        el.pagesBody.innerHTML = "";
+        for (const r of rows) {
+            const tr = document.createElement("tr");
+            const cls = r.status === "error" || r.status === "Erreur" ? "err" : (r.status === "stop" || r.status === "length" ? "ok" : "run");
+            const pctSaved = r.origBytes > 0 ? Math.round((1 - r.sentBytes / r.origBytes) * 100) : 0;
+            const barHtml = r.totalPageMs > 0
+                ? PHASES.map(p => {
+                    const w = ((r[p.key] || 0) / r.totalPageMs) * 100;
+                    return w > 0 ? `<div style="width:${w}%;background:${p.color}" title="${p.label}: ${fmtMs(r[p.key])}"></div>` : "";
+                }).join("")
+                : "";
+            const serverPrepExtra = r.serverReadMs != null ? ` <span class="muted">(read ${Math.round(r.serverReadMs)}ms)</span>` : "";
+            tr.innerHTML = `
+                <td><strong>#${r.jobId}</strong> ${r.filename} <span class="muted">${r.pageLabel}</span></td>
+                <td class="left"><span class="badge ${cls}">${r.status}</span></td>
+                <td>${fmtBytes(r.origBytes)} → ${fmtBytes(r.sentBytes)} <span class="muted">(${pctSaved >= 0 ? `-${pctSaved}%` : `+${-pctSaved}%`})</span></td>
+                <td>${r.origDim} → ${r.sentDim}</td>
+                <td>${fmtMs(r.clientPrepMs)}</td>
+                <td>${fmtMs(r.uploadQueueMs)}</td>
+                <td>${fmtMs(r.networkUploadMs)}</td>
+                <td>${fmtMs(r.serverPrepMs)}${serverPrepExtra}</td>
+                <td>${fmtMs(r.vllmQueueMs)}</td>
+                <td>${fmtMs(r.prefillMs)}</td>
+                <td>${fmtMs(r.decodeMs)}</td>
+                <td><strong>${fmtMs(r.totalPageMs)}</strong></td>
+                <td>${r.promptTokens ?? "—"} / ${r.generatedTokens ?? "—"}</td>
+                <td>${r.tokPerSec ? `${r.tokPerSec.toFixed(1)} tok/s` : "—"}</td>
+                <td><div class="mini-bar">${barHtml}</div></td>
+            `;
+            el.pagesBody.append(tr);
+        }
+
+        el.exportCsv.disabled = rows.length === 0;
+        el.exportJson.disabled = rows.length === 0;
+    }
+
+    function downloadText(filename, text, type) {
+        const url = URL.createObjectURL(new Blob([text], {type}));
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        a.click();
+        URL.revokeObjectURL(url);
+    }
+
+    el.exportJson.onclick = () => downloadText("lel-debug-timings.json", JSON.stringify(collectRows(), null, 2), "application/json");
+    el.exportCsv.onclick = () => {
+        const rows = collectRows();
+        if (!rows.length) return;
+        const headers = Object.keys(rows[0]);
+        const csv = [headers.join(","), ...rows.map(r => headers.map(h => JSON.stringify(r[h] ?? "")).join(","))].join("\n");
+        downloadText("lel-debug-timings.csv", csv, "text/csv");
+    };
+    el.clearBtn.onclick = () => {
+        for (const j of jobs) j.controller.abort();
+        jobs.clear();
+        batchStartMs = null;
+        lastDoneMs = null;
+        addLog("Session réinitialisée.");
+        render();
+    };
+    el.clearLog.onclick = () => { el.log.innerHTML = ""; };
+    el.choose.onclick = () => el.file.click();
+    el.file.onchange = () => { addFiles(el.file.files); el.file.value = ""; };
+    window.addEventListener("dragover", e => e.preventDefault());
+    el.drop.addEventListener("dragover", () => el.drop.classList.add("drag"));
+    el.drop.addEventListener("dragleave", e => { if (!el.drop.contains(e.relatedTarget)) el.drop.classList.remove("drag"); });
+    window.addEventListener("drop", e => { e.preventDefault(); el.drop.classList.remove("drag"); addFiles(e.dataTransfer.files); });
+    el.uploadLimit.onchange = () => { releaseUploadSlot(); pump(); };
+    el.prepLookahead.onchange = () => pump();
+    render();
+})();
+</script>
+</body>
+</html>

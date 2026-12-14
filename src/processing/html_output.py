@@ -53,7 +53,7 @@ def _log_fragment_timing(page_index, result, finish_reason, timing):
     )
 
 
-async def stream_html_fragments(metadata, pages, outputs, *, diagnostics=False):
+async def stream_html_fragments(metadata, pages, outputs, *, diagnostics=False, include_timing=False):
     """Multiplex one delta iterator per crop as independently ordered NDJSON."""
     def encode(event):
         return (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
@@ -79,9 +79,10 @@ async def stream_html_fragments(metadata, pages, outputs, *, diagnostics=False):
             timing = _fragment_timing(result, first_html_s, perf_counter() - started)
             _log_fragment_timing(page_index, result, finish_reason, timing)
             done = {"type": "done", "pageIndex": page_index, "finishReason": finish_reason}
+            if diagnostics or include_timing:
+                done["timing"] = timing
             if diagnostics:
                 spec = getattr(output, "spec_decode_metrics", None)
-                done["timing"] = timing
                 if spec is not None:
                     done["speculative_decoding"] = spec.to_dict()
             await queue.put(done)
