@@ -23,6 +23,7 @@ from processing.stream_metrics import ScoredLines, score_range, token_text_spans
 from processing.html_output import (
     HTML_CONTEXT_LENGTH, HTML_MAX_TOKENS, stream_html_fragments, unwrap_html_fragment,
 )
+from processing.html_json import collect_html_as_json, stream_html_as_json
 from templates.tasks.HTML import HTML_PBD_PROMPT, HTML_PROMPT
 from templates.tasks.HTR import QWEN35_PBD_USER
 if QWEN_VERSION == "qwen25":
@@ -520,14 +521,56 @@ class HTREngine:
         return contents, metadata, crops, read_s, prep_s
 
     async def transcribe(self, request: Request, stream: bool = False) -> Response:
-        contents, metadata, crops, _, _ = await self._read_and_prepare(
-            request, self.tsv_prompt, qwen_version=QWEN_VERSION,
+        from vllm.sampling_params import RequestOutputKind, SamplingParams
+        from vllm.utils import random_uuid
+
+        context = self.engine.vllm_config.model_config.max_model_len
+        if context < HTML_CONTEXT_LENGTH:
+            raise HTTPException(503, f"HTML transcription requires a context of at least {HTML_CONTEXT_LENGTH} tokens")
+
+        contents, metadata, crops, read_s, prep_s = await self._read_and_prepare(
+            request, self.html_prompt, qwen_version="qwen35",
         )
-        request_dict = {"max_tokens": 4096*3, "logprobs": 1}
-        return await self.__call__(
-            request=request, image=contents, prompt="", metadata=metadata,
-            request_dict=request_dict, stream=stream, prepared_crops=crops,
+        render_start = time.perf_counter()
+        rendered_inputs = await self._render_inputs_for_engine([inputs for inputs, _, _ in crops])
+        render_s = time.perf_counter() - render_start
+        preprocess_ms = (prep_s + render_s) * 1000
+        read_ms = read_s * 1000
+        sampling = SamplingParams(
+            temperature=0.0,
+            max_tokens=HTML_MAX_TOKENS,
+            logprobs=1,
+            output_kind=RequestOutputKind.DELTA,
         )
+        pages = [
+            {"offsetX": offset, "width": round(1000 / ratios[0]), "height": round(1000 / ratios[1])}
+            for _, ratios, offset in crops
+        ]
+        request_ids = [random_uuid() for _ in crops]
+        if hasattr(self, "logger") and self.logger is not None:
+            self.logger.info(
+                "HTR_JSON_FROM_HTML_PREPROCESS request_ids=%s bytes=%d crops=%d read_s=%.3f prep_s=%.3f render_s=%.3f",
+                ",".join(request_ids), len(contents), len(crops), read_s, prep_s, render_s,
+            )
+        outputs = [
+            self.engine.generate(rendered, sampling, request_id=request_id)
+            for rendered, request_id in zip(rendered_inputs, request_ids, strict=True)
+        ]
+        special_ids = self._get_special_ids()
+
+        if stream:
+            return StreamingResponse(
+                stream_html_as_json(metadata, pages, crops, outputs, special_ids),
+                media_type="application/x-ndjson",
+                headers={
+                    "X-Accel-Buffering": "no",
+                    "Cache-Control": "no-cache, no-transform",
+                    "Server-Timing": f"htr_preprocess;dur={preprocess_ms:.3f}, htr_read;dur={read_ms:.3f}",
+                },
+            )
+
+        result = await collect_html_as_json(metadata, pages, crops, outputs, special_ids)
+        return JSONResponse(result)
 
     async def transcribe_html(self, request: Request, stream: bool = False) -> Response:
         from vllm.sampling_params import RequestOutputKind, SamplingParams

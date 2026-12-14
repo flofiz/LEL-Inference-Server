@@ -1,0 +1,638 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src blob: data:; frame-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'">
+<title>Lettres en Lumières · Reconstruction HTML depuis JSON</title>
+<style>
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100dvh; display: flex; flex-direction: column; color: #203047; background: #eef2f7; font: 15px system-ui, sans-serif; }
+    [hidden] { display: none !important; }
+    header { background: #14253b; color: #fff; padding: 18px clamp(16px, 4vw, 56px); }
+    header p { margin: 3px 0 0; color: #b9d4e6; }
+    h1 { margin: 0; font-size: clamp(20px, 3vw, 29px); }
+    .workspace { display: grid; grid-template-columns: minmax(215px, 1fr) minmax(270px, 2fr); gap: 12px; padding: 14px clamp(16px, 4vw, 56px); background: #fff; border-bottom: 1px solid #d8e1eb; }
+    #drop { display: grid; place-items: center; gap: 4px; min-height: 86px; border: 2px dashed #9babbd; border-radius: 10px; padding: 8px; text-align: center; }
+    #drop.drag { border-color: #08647a; background: #e1f6fa; }
+    .selection { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; min-width: 0; }
+    #filename { overflow-wrap: anywhere; font-weight: 500; }
+    .status { grid-column: 1 / -1; min-height: 1.35em; color: #40556d; }
+    .status.error { color: #9d2430; }
+    button, a.action { display: inline-block; padding: 7px 12px; border: 1px solid #a8b9c9; border-radius: 7px; color: #23384f; background: #fff; font: inherit; text-decoration: none; cursor: pointer; }
+    button:hover:not(:disabled), a.action:hover { border-color: #08647a; background: #f4f9fb; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    button:focus-visible, a:focus-visible { outline: 3px solid #16a6c0; outline-offset: 2px; }
+    .documents { flex: 1; min-height: 0; display: grid; grid-template-columns: clamp(120px, 12vw, 170px) minmax(0, 1fr); }
+    .rail { min-height: 0; display: flex; flex-direction: column; border-right: 1px solid #d8e1eb; background: #fff; }
+    .rail-tools { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px; border-bottom: 1px solid #e6edf4; }
+    #tabs { overflow: auto; padding: 4px; display: flex; flex-direction: column; gap: 4px; }
+    .tab-row { display: grid; grid-template-columns: minmax(0, 1fr) 24px; gap: 2px; align-items: center; }
+    .tab-row .tab { min-width: 0; padding: 5px 6px; text-align: left; font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .tab-row .remove { padding: 4px; font-size: 12px; }
+    .tab.current { border-color: #08647a; background: #def1f6; font-weight: 600; }
+    .tab.failed { border-color: #aa4651; color: #9d2430; }
+    .viewers { min-height: 0; position: relative; }
+    .viewers iframe { display: block; width: 100%; height: 100%; border: 0; background: #eef2f7; }
+    #waiting { padding: 20px; color: #40556d; }
+    .viewing { height: 100dvh; overflow: hidden; }
+    .viewing > header, .viewing #drop { display: none; }
+    .viewing .workspace { display: flex; flex: 0 0 auto; align-items: center; flex-wrap: wrap; gap: 4px 10px; padding: 6px 12px; font-size: 13px; }
+    .viewing .selection { gap: 8px; }
+    .viewing #filename { max-width: min(30vw, 280px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .viewing .status { margin-left: auto; }
+    .viewing button, .viewing a.action { padding: 4px 9px; }
+    @media (max-width: 630px) { .workspace { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+    <h1>Lettres en Lumières</h1>
+    <p>Reconstruction HTML · Importez un fichier JSON contenant les métadonnées de structure, les lignes (<code>shapes</code>) et <code>imageData</code></p>
+</header>
+<section class="workspace" aria-label="Importer un fichier JSON">
+    <div id="drop">
+        <strong>Déposez un ou plusieurs fichiers JSON ici</strong>
+        <input id="file" type="file" accept=".json,application/json" multiple hidden>
+        <button id="choose" type="button">Choisir un fichier JSON</button>
+    </div>
+    <div class="selection">
+        <span id="filename">Aucun fichier JSON sélectionné</span>
+        <a class="action" id="download-viewer" hidden>Télécharger le HTML</a>
+        <a class="action" id="download-fragment" hidden>Télécharger le fragment HTML</a>
+    </div>
+    <div id="status" class="status" role="status" aria-live="polite">Traitement 100 % local dans votre navigateur, aucune donnée n’est envoyée.</div>
+</section>
+<div class="documents" id="documents" hidden>
+    <nav class="rail" aria-label="Fichiers JSON ouverts">
+        <div class="rail-tools">
+            <button id="add" type="button" title="Ajouter des fichiers JSON">+ Ajouter</button>
+            <button id="close-all" type="button" title="Tout fermer">× Tout</button>
+        </div>
+        <div id="tabs"></div>
+    </nav>
+    <div class="viewers" id="viewers"><p id="waiting">Sélectionnez un fichier JSON.</p></div>
+</div>
+<script>
+const ALLOWED_TAGS = new Set("p h1 h2 h3 h4 h5 h6 span table caption thead tbody tfoot tr th td aside signature page_number del br em strong i b sub sup".split(" "));
+const VOID_TAGS = new Set(["br"]);
+const TAG_TYPES = {
+    aside: "aside",
+    signature: "signature",
+    page_number: "page-number",
+    table: "table",
+    h1: "heading", h2: "heading", h3: "heading", h4: "heading", h5: "heading", h6: "heading",
+};
+
+const VIEWER_STYLE = `
+* { box-sizing: border-box; }
+body { margin: 0; height: 100dvh; display: flex; flex-direction: column;
+    color: #242e38; background: #f1ede5; font: 14px system-ui, sans-serif; }
+.bar, .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; }
+.bar { background: #fffaf2; padding: 6px 12px; border-bottom: 1px solid #d8ccb7; }
+.bar h1 { margin: 0; font-size: 14px; white-space: nowrap; }
+.bar label { display: inline-flex; align-items: center; gap: 5px; }
+#zoom { width: 85px; }
+#status { flex: 1 1 140px; min-width: 0; color: #516074; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+main { display: grid; grid-template-columns: minmax(0, 55fr) minmax(0, 45fr); flex: 1; min-height: 0; }
+.scan { background: #28323e; overflow: auto; min-height: 0; }
+.scan svg { display: block; height: auto; margin-inline: auto; }
+.box { fill: #28e0fc18; stroke: #05daf5; stroke-width: 1.1; cursor: pointer; }
+.box.page-0 { fill: #ffba4b20; stroke: #ffb346; }
+.box.tag-table { fill: #47be8c18; stroke: #2dcb96; }
+.box.tag-aside { fill: #ad7bff29; stroke: #b78cff; }
+.box.tag-signature { fill: #f57a7a22; stroke: #fa8a80; }
+.box.tag-page-number { fill: #c4ccd629; stroke: #d9e1eb; }
+.box.tag-heading { fill: #e9cc5a24; stroke: #e8c75d; }
+.box.active { fill: #ffed3990; stroke: #fff423; stroke-width: 3; }
+.hide-boxes .box { visibility: hidden; }
+.transcript { min-width: 0; overflow: auto; padding: 10px; }
+.fragment { background: #fffdf8; border: 1px solid #ded3be; border-radius: 8px; margin-bottom: 10px; padding: 12px; }
+.fragment > h2 { margin: 0 0 9px; font-size: 14px; font-weight: 600; color: #4d5660; }
+.fragment-body { overflow: auto; color: #27231d; font: 17px/1.5 Georgia, "Times New Roman", serif; }
+.fragment-body p { margin: .6em 0; }
+.fragment-body span + span::before { content: " "; }
+.fragment-body h1, .fragment-body h2, .fragment-body h3,
+.fragment-body h4, .fragment-body h5, .fragment-body h6 { margin: .7em 0 .3em; color: #423725; }
+.fragment-body aside { margin: .65em 0; padding: .4em .75em; border-left: 3px solid #8c63c6;
+    background: #f3ecfc; color: #533875; font-style: italic; }
+.fragment-body signature { display: block; margin: .65em 0; padding: .25em .6em;
+    border-top: 1px dashed #d7a6a0; color: #772f2a; text-align: right; font-style: italic; font-weight: 600; }
+.fragment-body page_number { display: inline-block; margin: .25em 0; padding: 1px 7px;
+    border: 1px solid #ded7c9; border-radius: 5px; color: #515b69; background: #f2eee6;
+    font: 12px/1.5 system-ui, sans-serif; font-variant-numeric: tabular-nums; }
+.fragment-body del { color: #75665c; text-decoration-thickness: 1.5px; }
+table { border-collapse: collapse; width: max-content; min-width: 100%; margin: 8px 0; font-size: 15px; line-height: 1.4; }
+td, th { border: 1px solid #d5c7ad; padding: 3px 5px; min-width: 12px; vertical-align: top; }
+thead, tfoot { background: #f0e7d5; }
+[data-segment] { cursor: pointer; }
+.transcript [data-segment].active { background: #ffea8a; outline: 1px solid #d18c0c; }
+@media (max-width: 720px) {
+    main { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 52fr) minmax(0, 48fr); }
+}
+@page { size: A4 portrait; margin: 12mm; }
+@media print {
+    body, main { display: block; height: auto; background: white; }
+    .bar, .scan { display: none; }
+    .transcript, .fragment-body { overflow: visible; padding: 0; }
+    .fragment { border: 0; padding: 0; margin: 0; background: white; }
+    .fragment + .fragment { break-before: page; }
+    .fragment > h2 { break-after: avoid; }
+    .fragment-body { font-size: 11pt; overflow-wrap: anywhere; }
+    .fragment-body table { width: 100%; min-width: 0; font-size: 8pt; }
+    .fragment-body thead { display: table-header-group; }
+    .fragment-body tfoot { display: table-row-group; }
+    .fragment-body tr { break-inside: avoid; }
+    .fragment-body th, .fragment-body td { min-width: 0; padding: 2px; }
+    .transcript [data-segment].active { background: transparent; outline: none; }
+}
+`;
+
+const VIEWER_SCRIPT = `
+const overlay = document.querySelector("#overlay");
+const scan = document.querySelector(".scan");
+const svg = scan.querySelector("svg");
+const zoom = document.querySelector("#zoom");
+const pairs = new Map();
+function indexSegments() {
+    pairs.clear();
+    for (const element of document.querySelectorAll("[data-segment]")) {
+        const key = element.dataset.segment;
+        if (!pairs.has(key)) pairs.set(key, []);
+        pairs.get(key).push(element);
+    }
+}
+indexSegments();
+let active = [];
+function select(key) {
+    for (const element of active) element.classList.remove("active");
+    active = pairs.get(key) || [];
+    for (const element of active) element.classList.add("active");
+    const [fragment, index] = key.split("-");
+    const text = active.find(element => element.closest(".transcript"))?.textContent.trim() || "";
+    document.querySelector("#status").textContent =
+        "Fragment " + fragment + " · segment " + index + (text ? " · " + text.slice(0, 100) : "");
+}
+document.querySelector("main").addEventListener("pointerover", event => {
+    const target = event.target.closest("[data-segment]");
+    if (target) select(target.dataset.segment);
+});
+document.querySelector("main").addEventListener("click", event => {
+    const target = event.target.closest("[data-segment]");
+    if (!target) return;
+    select(target.dataset.segment);
+    for (const element of active)
+        if (element !== target) element.scrollIntoView({block: "center", inline: "center"});
+});
+overlay.addEventListener("change", () => scan.classList.toggle("hide-boxes", !overlay.checked));
+document.querySelector("#print").addEventListener("click", () => window.print());
+function fitImage() {
+    const {width, height} = scan.getBoundingClientRect();
+    const image = svg.viewBox.baseVal;
+    if (image.width && image.height) {
+        const fittedWidth = Math.min(width, height * image.width / image.height);
+        svg.style.width = fittedWidth * Number(zoom.value) / 100 + "px";
+    }
+    document.querySelector("#zoom-value").textContent = zoom.value + "%";
+}
+zoom.addEventListener("input", fitImage);
+new ResizeObserver(fitImage).observe(scan);
+fitImage();
+`;
+
+function escapeHtml(str) {
+    return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+}
+
+function resolveImageDataUrl(imageData) {
+    if (!imageData || typeof imageData !== "string") return "";
+    const trimmed = imageData.trim();
+    if (trimmed.startsWith("data:image/")) return trimmed;
+    let mime = "image/jpeg";
+    if (trimmed.startsWith("iVBOR")) mime = "image/png";
+    else if (trimmed.startsWith("UklGR")) mime = "image/webp";
+    else if (trimmed.startsWith("R0lGOD")) mime = "image/gif";
+    return `data:${mime};base64,${trimmed}`;
+}
+
+function loadImageDimensions(dataUrl) {
+    return new Promise((resolve) => {
+        if (!dataUrl) {
+            resolve({width: 1000, height: 1000});
+            return;
+        }
+        const img = new Image();
+        img.onload = () => resolve({width: img.naturalWidth || 1000, height: img.naturalHeight || 1000});
+        img.onerror = () => resolve({width: 1000, height: 1000});
+        img.src = dataUrl;
+    });
+}
+
+function shapeBbox(points) {
+    if (!Array.isArray(points) || points.length === 0) return null;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const pt of points) {
+        if (!Array.isArray(pt) || pt.length < 2) continue;
+        const x = Number(pt[0]), y = Number(pt[1]);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+    }
+    if (!Number.isFinite(minX)) return null;
+    return [minX, minY, maxX, maxY];
+}
+
+function concatNodeText(children) {
+    if (!Array.isArray(children)) return "";
+    let out = "";
+    for (const child of children) {
+        if (typeof child === "string") out += child;
+        else if (child && typeof child === "object") out += concatNodeText(child.children);
+    }
+    return out;
+}
+
+function buildPageFromStructure(page, pageIndex, shapes, fallbackWidth, fallbackHeight) {
+    const number = pageIndex + 1;
+    const pageWidth = Number(page.width) || fallbackWidth || 1;
+    const pageHeight = Number(page.height) || fallbackHeight || 1;
+    const offsetX = Number(page.offsetX) || 0;
+    const boxes = [];
+    const viewerParts = [];
+    const rawParts = [];
+
+    function renderNode(node, context) {
+        if (typeof node === "string") {
+            const escaped = escapeHtml(node);
+            viewerParts.push(escaped);
+            rawParts.push(escaped);
+            return;
+        }
+        if (!node || typeof node !== "object") return;
+        const tag = String(node.tag || "").toLowerCase();
+        if (!ALLOWED_TAGS.has(tag)) {
+            if (Array.isArray(node.children)) {
+                for (const child of node.children) renderNode(child, context);
+            }
+            return;
+        }
+
+        const kind = Object.hasOwn(TAG_TYPES, tag) ? TAG_TYPES[tag] : context;
+        const viewerAttrs = [];
+        const rawAttrs = [];
+        const attrs = node.attrs && typeof node.attrs === "object" ? node.attrs : {};
+
+        if (tag === "td" || tag === "th") {
+            for (const key of ["colspan", "rowspan"]) {
+                const val = attrs[key];
+                if (val && /^\d+$/.test(String(val))) {
+                    const attrStr = ` ${key}="${escapeHtml(val)}"`;
+                    viewerAttrs.push(attrStr);
+                    rawAttrs.push(attrStr);
+                }
+            }
+        }
+        for (const key of ["id", "data-target"]) {
+            if (attrs[key]) {
+                const attrStr = ` ${key}="${escapeHtml(attrs[key])}"`;
+                rawAttrs.push(attrStr);
+            }
+        }
+
+        const hasShape = Number.isInteger(node.shapeIndex) && shapes[node.shapeIndex];
+        if (hasShape) {
+            const shape = shapes[node.shapeIndex];
+            const bbox = shapeBbox(shape.points);
+            if (bbox) {
+                const [bx1, by1, bx2, by2] = bbox;
+                const segIdx = boxes.length + 1;
+                const key = `${number}-${segIdx}`;
+                const angle = Number.isInteger(node.angle) ? node.angle : 0;
+                viewerAttrs.push(` data-segment="${key}"`);
+                boxes.push(
+                    `<rect class="box page-${number % 2}${kind ? " tag-" + kind : ""}" data-segment="${key}" ` +
+                    `x="${bx1.toFixed(2)}" y="${by1.toFixed(2)}" width="${Math.max(1, bx2 - bx1).toFixed(2)}" ` +
+                    `height="${Math.max(1, by2 - by1).toFixed(2)}" vector-effect="non-scaling-stroke">` +
+                    `<title>Fragment ${number}, segment ${segIdx}, angle ${angle}°</title></rect>`
+                );
+                const nx1 = Math.round(((bx1 - offsetX) / pageWidth) * 1000);
+                const ny1 = Math.round((by1 / pageHeight) * 1000);
+                const nx2 = Math.round(((bx2 - offsetX) / pageWidth) * 1000);
+                const ny2 = Math.round((by2 / pageHeight) * 1000);
+                rawAttrs.push(` coord="${nx1},${ny1},${nx2},${ny2},${angle}"`);
+            }
+
+            viewerParts.push(`<${tag}${viewerAttrs.join("")}>`);
+            rawParts.push(`<${tag}${rawAttrs.join("")}>`);
+            const label = String(shape.label ?? "");
+            if (Array.isArray(node.children) && concatNodeText(node.children) === label) {
+                for (const child of node.children) renderNode(child, kind);
+            } else {
+                const escaped = escapeHtml(label);
+                viewerParts.push(escaped);
+                rawParts.push(escaped);
+            }
+            viewerParts.push(`</${tag}>`);
+            rawParts.push(`</${tag}>`);
+            return;
+        }
+
+        viewerParts.push(`<${tag}${viewerAttrs.join("")}>`);
+        rawParts.push(`<${tag}${rawAttrs.join("")}>`);
+        if (VOID_TAGS.has(tag)) return;
+        if (Array.isArray(node.children)) {
+            for (const child of node.children) renderNode(child, kind);
+        }
+        viewerParts.push(`</${tag}>`);
+        rawParts.push(`</${tag}>`);
+    }
+
+    for (const child of (page.children || [])) {
+        renderNode(child, "");
+    }
+
+    return {
+        viewerFragment: viewerParts.join(""),
+        rawFragment: rawParts.join(""),
+        boxes: boxes.join(""),
+        segmentCount: boxes.length,
+        finishReason: page.finishReason || "stop",
+    };
+}
+
+function buildFallbackPage(shapes, width, height) {
+    const boxes = [];
+    const viewerParts = [];
+    const rawParts = [];
+    shapes.forEach((shape, idx) => {
+        const bbox = shapeBbox(shape?.points);
+        const label = String(shape?.label ?? "");
+        const segIdx = idx + 1;
+        const key = `1-${segIdx}`;
+        if (bbox) {
+            const [bx1, by1, bx2, by2] = bbox;
+            boxes.push(
+                `<rect class="box page-1" data-segment="${key}" ` +
+                `x="${bx1.toFixed(2)}" y="${by1.toFixed(2)}" width="${Math.max(1, bx2 - bx1).toFixed(2)}" ` +
+                `height="${Math.max(1, by2 - by1).toFixed(2)}" vector-effect="non-scaling-stroke">` +
+                `<title>Fragment 1, segment ${segIdx}</title></rect>`
+            );
+            const nx1 = Math.round((bx1 / width) * 1000);
+            const ny1 = Math.round((by1 / height) * 1000);
+            const nx2 = Math.round((bx2 / width) * 1000);
+            const ny2 = Math.round((by2 / height) * 1000);
+            viewerParts.push(`<p><span data-segment="${key}">${escapeHtml(label)}</span></p>`);
+            rawParts.push(`<p><span coord="${nx1},${ny1},${nx2},${ny2},0">${escapeHtml(label)}</span></p>\n`);
+        } else {
+            viewerParts.push(`<p><span>${escapeHtml(label)}</span></p>`);
+            rawParts.push(`<p><span>${escapeHtml(label)}</span></p>\n`);
+        }
+    });
+    return {
+        viewerFragment: viewerParts.join(""),
+        rawFragment: rawParts.join(""),
+        boxes: boxes.join(""),
+        segmentCount: boxes.length,
+        finishReason: "legacy",
+    };
+}
+
+async function reconstructFromJson(data) {
+    if (!data || typeof data !== "object") {
+        throw new Error("Le fichier JSON doit contenir un objet.");
+    }
+    const shapes = Array.isArray(data.shapes) ? data.shapes : [];
+    const imageUrl = resolveImageDataUrl(data.imageData);
+    let width = Number(data.imageWidth);
+    let height = Number(data.imageHeight);
+    if (!Number.isFinite(width) || width < 1 || !Number.isFinite(height) || height < 1) {
+        const dims = await loadImageDimensions(imageUrl);
+        width = dims.width;
+        height = dims.height;
+    }
+
+    const pages = Array.isArray(data.structure?.pages) && data.structure.pages.length > 0
+        ? data.structure.pages
+        : null;
+
+    let total = 0;
+    const fragments = [];
+    const boxes = [];
+    const rawFragments = [];
+
+    if (pages) {
+        pages.forEach((page, i) => {
+            const built = buildPageFromStructure(page, i, shapes, width, height);
+            total += built.segmentCount;
+            fragments.push(
+                `<section class="fragment" data-page-index="${i}"><h2>Fragment ${i + 1} · ` +
+                `${built.segmentCount} segments <small>(${escapeHtml(built.finishReason)})</small></h2>` +
+                `<div class="fragment-body">${built.viewerFragment}</div></section>`
+            );
+            boxes.push(`<g data-page-index="${i}">${built.boxes}</g>`);
+            rawFragments.push(built.rawFragment);
+        });
+    } else {
+        const built = buildFallbackPage(shapes, width, height);
+        total = built.segmentCount;
+        fragments.push(
+            `<section class="fragment" data-page-index="0"><h2>Fragment 1 · ` +
+            `${built.segmentCount} segments <small>(sans métadonnées structure)</small></h2>` +
+            `<div class="fragment-body">${built.viewerFragment}</div></section>`
+        );
+        boxes.push(`<g data-page-index="0">${built.boxes}</g>`);
+        rawFragments.push(built.rawFragment);
+    }
+
+    const safeScript = VIEWER_SCRIPT.replace(/<\/script>/gi, "<\\/script>");
+    const viewerHtml = `<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Aperçu de la transcription</title><style>${VIEWER_STYLE}</style></head>
+<body><header class="bar"><h1>Image et transcription · <span id="segment-count">${total}</span> segments</h1>
+<div class="controls">
+<label><input id="overlay" type="checkbox" checked>Afficher les segments</label>
+<label title="100 % affiche l’image entière"><input id="zoom" type="range" min="100" max="350" step="10" value="100" aria-label="Zoom"> <output id="zoom-value">100%</output></label>
+<button id="print" type="button">PDF A4</button>
+</div><span id="status">Cliquez sur un segment pour le retrouver.</span></header>
+<main><div class="scan"><svg viewBox="0 0 ${width} ${height}" aria-label="Image originale et segments">
+${imageUrl ? `<image href="${escapeHtml(imageUrl)}" width="${width}" height="${height}"/>` : ""}
+${boxes.join("")}</svg></div><div class="transcript">${fragments.join("")}</div></main>
+<script>${safeScript}<\/script></body></html>
+`;
+
+    return {
+        viewerHtml,
+        rawHtml: rawFragments.join("\n"),
+        segmentCount: total,
+        hasStructure: Boolean(pages),
+        shapeCount: shapes.length,
+    };
+}
+
+// UI wiring
+const picker = document.querySelector("#file");
+const drop = document.querySelector("#drop");
+const choose = document.querySelector("#choose");
+const documents = document.querySelector("#documents");
+const tabs = document.querySelector("#tabs");
+const viewers = document.querySelector("#viewers");
+const waiting = document.querySelector("#waiting");
+const filename = document.querySelector("#filename");
+const status = document.querySelector("#status");
+const downloadViewer = document.querySelector("#download-viewer");
+const downloadFragment = document.querySelector("#download-fragment");
+
+const jobs = new Set();
+let selected = null;
+let mounted = null;
+let viewerUrl = null;
+let fragmentUrl = null;
+
+function setStatus(text, isError = false) {
+    status.textContent = text;
+    status.classList.toggle("error", isError);
+}
+
+function revokeUrls() {
+    if (viewerUrl) { URL.revokeObjectURL(viewerUrl); viewerUrl = null; }
+    if (fragmentUrl) { URL.revokeObjectURL(fragmentUrl); fragmentUrl = null; }
+}
+
+function refresh() {
+    document.body.classList.toggle("viewing", Boolean(selected));
+    documents.hidden = !selected;
+    if (mounted && mounted !== selected) {
+        mounted.frame?.remove();
+        mounted.frame = null;
+        mounted = null;
+    }
+    if (selected && !mounted && selected.viewerHtml) {
+        const frame = document.createElement("iframe");
+        frame.title = selected.file.name;
+        frame.srcdoc = selected.viewerHtml;
+        viewers.append(frame);
+        selected.frame = frame;
+        mounted = selected;
+    }
+    for (const job of jobs) {
+        job.tab.classList.toggle("current", job === selected);
+        if (job === selected) job.tab.setAttribute("aria-current", "true");
+        else job.tab.removeAttribute("aria-current");
+    }
+    waiting.hidden = Boolean(mounted);
+    waiting.textContent = selected?.error ? selected.label : "Chargement…";
+    filename.textContent = filename.title = selected?.file.name || "Aucun fichier JSON sélectionné";
+
+    revokeUrls();
+    if (selected?.viewerHtml) {
+        const base = selected.file.name.replace(/\.json$/i, "");
+        viewerUrl = URL.createObjectURL(new Blob([selected.viewerHtml], {type: "text/html;charset=utf-8"}));
+        downloadViewer.href = viewerUrl;
+        downloadViewer.download = `${base}-transcription.html`;
+        downloadViewer.hidden = false;
+
+        fragmentUrl = URL.createObjectURL(new Blob([selected.rawHtml], {type: "text/html;charset=utf-8"}));
+        downloadFragment.href = fragmentUrl;
+        downloadFragment.download = `${base}-fragment.html`;
+        downloadFragment.hidden = false;
+    } else {
+        downloadViewer.hidden = true;
+        downloadViewer.removeAttribute("href");
+        downloadFragment.hidden = true;
+        downloadFragment.removeAttribute("href");
+    }
+    setStatus(selected?.label || "Traitement 100 % local dans votre navigateur, aucune donnée n’est envoyée.", selected?.error);
+}
+
+function removeJob(job) {
+    jobs.delete(job);
+    if (mounted === job) {
+        job.frame?.remove();
+        mounted = null;
+    }
+    job.row.remove();
+    if (selected === job) {
+        selected = [...jobs][0] || null;
+    }
+    refresh();
+}
+
+async function openJsonFile(file) {
+    const row = document.createElement("div");
+    row.className = "tab-row";
+    const tab = document.createElement("button");
+    tab.type = "button";
+    tab.className = "tab";
+    tab.textContent = file.name;
+    tab.title = file.name;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "remove";
+    remove.textContent = "×";
+    remove.title = `Fermer ${file.name}`;
+    row.append(tab, remove);
+    tabs.append(row);
+
+    const job = {file, row, tab, viewerHtml: null, rawHtml: null, label: "Lecture…", error: false, frame: null};
+    jobs.add(job);
+    tab.addEventListener("click", () => { selected = job; refresh(); });
+    remove.addEventListener("click", () => removeJob(job));
+
+    if (!selected) selected = job;
+    refresh();
+
+    try {
+        const text = await file.text();
+        const data = JSON.parse(text);
+        const result = await reconstructFromJson(data);
+        job.viewerHtml = result.viewerHtml;
+        job.rawHtml = result.rawHtml;
+        job.label = result.hasStructure
+            ? `HTML reconstruit · ${result.segmentCount} segments (${result.shapeCount} lignes)`
+            : `HTML reconstruit sans champ structure · ${result.segmentCount} segments`;
+        job.error = false;
+    } catch (err) {
+        job.error = true;
+        job.tab.classList.add("failed");
+        job.label = `Erreur (${file.name}) : ${err.message || "JSON invalide"}`;
+    }
+    if (selected === job) refresh();
+}
+
+function handleFiles(fileList) {
+    for (const file of fileList) {
+        openJsonFile(file);
+    }
+}
+
+choose.addEventListener("click", () => picker.click());
+document.querySelector("#add").addEventListener("click", () => picker.click());
+picker.addEventListener("change", () => {
+    handleFiles(picker.files);
+    picker.value = "";
+});
+document.querySelector("#close-all").addEventListener("click", () => {
+    for (const job of [...jobs]) removeJob(job);
+});
+for (const eventName of ["dragenter", "dragover"]) {
+    drop.addEventListener(eventName, event => {
+        event.preventDefault();
+        drop.classList.add("drag");
+    });
+}
+for (const eventName of ["dragleave", "drop"]) {
+    drop.addEventListener(eventName, event => {
+        event.preventDefault();
+        drop.classList.remove("drag");
+    });
+}
+drop.addEventListener("drop", event => handleFiles(event.dataTransfer.files));
+</script>
+</body>
+</html>
