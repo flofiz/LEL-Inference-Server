@@ -84,8 +84,8 @@ def cut_image(image):
     width, height = image.size
     if width > height:
         milieu = width / 2
-        split_left = int(milieu * 1.03)
-        split_right = int(milieu * 0.97)
+        split_left = int(milieu * 1.05)
+        split_right = int(milieu * 0.95)
         # C-level PIL crops avoid copying the entire full-res RGB buffer into NumPy.
         g_image = image.crop((0, 0, split_left, height))
         d_image = image.crop((split_right, 0, width, height))
