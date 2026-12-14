@@ -70,7 +70,8 @@ def reshape_image(image, qwen_version="qwen25", *, patch_size=None, max_patches=
         else:
             grid_h = max_patches // grid_w
     new_size = grid_w * patch_size, grid_h * patch_size
-    image = image.resize(new_size, Image.LANCZOS)
+    if new_size != image.size:
+        image = image.resize(new_size, Image.LANCZOS)
     new_img_width, new_img_height = image.size
     if qwen_version == "qwen25":
         ratios = (new_img_width / img_width, new_img_height / img_height)

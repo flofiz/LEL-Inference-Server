@@ -116,3 +116,16 @@ def test_get_inputs_and_size_async_decodes_image_once(preprocessing, monkeypatch
     assert decode_calls == 1
     assert size == (320, 160)
     assert [offset for _, _, offset in crops] == [0, 155]
+
+
+def test_reshape_skips_resize_when_already_grid_aligned(preprocessing, monkeypatch):
+    # 960 * 32 * 32 = 983040 min_pixels; 960x1024 = 983040 pixels and both dims % 32 == 0.
+    original = Image.new("RGB", (960, 1024))
+
+    def fail_resize(*args, **kwargs):
+        raise AssertionError("Image.resize should not be called when already aligned")
+
+    monkeypatch.setattr(original, "resize", fail_resize)
+    image, ratios = preprocessing.reshape_image(original, "qwen35", patch_size=32, max_patches=3072)
+    assert image is original
+    assert ratios == (1000 / 960, 1000 / 1024)

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self' https://lel.cotedor.fr; img-src blob: data:; frame-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self' https://lel.cotedor.fr; img-src blob: data:; frame-src 'self'; worker-src blob:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'">
 <title>Lettres en Lumières · Démo HTML</title>
 <style>
     * { box-sizing: border-box; }
@@ -229,10 +229,14 @@ function portableEvents(file, display) {
     const mimeByExtension = {jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp"};
     const jobs = new Set();
     const parallelLimit = 128;
-    const uploadLimit = 6;
+    const uploadLimit = 2;
+    const prepLookahead = 5;
+    const prepPoolSize = Math.min(4, Math.max(2, (navigator.hardwareConcurrency || 4) - 1));
     const uploadQueue = [];
     let uploadsInFlight = 0;
-    const qwen3kCropPixels = 3072 * 32 * 32;
+    const patchSize = 32;
+    const maxPatches = 3072;
+    const qwen3kCropPixels = maxPatches * patchSize * patchSize;
     let selected;
     let mounted;
     let downloadUrl;
@@ -403,6 +407,15 @@ function portableEvents(file, display) {
             running++;
             transcribe(job).finally(() => { running--; pump(); });
         }
+        // Pré-prépare jusqu'à `prepLookahead` images d'avance hors verrou d'upload.
+        let ahead = 0;
+        const maxPreparedAhead = uploadLimit + prepLookahead;
+        for (const job of jobs) {
+            if (job.uploaded || job.controller.signal.aborted) continue;
+            if (ahead >= maxPreparedAhead) break;
+            prepareJob(job);
+            ahead++;
+        }
     }
 
     function acquireUploadSlot(signal) {
@@ -436,11 +449,40 @@ function portableEvents(file, display) {
         uploadsInFlight = Math.max(0, uploadsInFlight - 1);
     }
 
-    async function prepareUploadFile(file) {
-        // Limite relevée temporairement (4 Mio -> 10 Mio) pour éviter un double redimensionnement JPEG
-        // client+serveur sur les doubles pages (ex. ASE ~4.8 Mio).
-        // TODO: penser à vérifier après ré-entraînement avec augmentations multi-échelle si on peut re-baisser cette limite à 4 Mio.
-        if (file.size <= 10 * 1024 * 1024 && file.type === "image/jpeg") return file;
+    function computeTargetSize(width, height) {
+        const isDouble = width > height;
+        if (isDouble) {
+            const budget = qwen3kCropPixels * (2 / 1.03);
+            if (width * height <= budget * 1.15) {
+                return {targetW: width, targetH: height, needsResize: false};
+            }
+            const scale = Math.sqrt(budget / (width * height));
+            return {
+                targetW: Math.max(1, Math.round(width * scale)),
+                targetH: Math.max(1, Math.round(height * scale)),
+                needsResize: true,
+            };
+        }
+        const overBudget = width * height > qwen3kCropPixels;
+        const scale = overBudget ? Math.sqrt(qwen3kCropPixels / (width * height)) : 1;
+        let gridW = Math.max(1, Math.floor(width * scale / patchSize));
+        let gridH = Math.max(1, Math.floor(height * scale / patchSize));
+        if (gridW * gridH > maxPatches) {
+            if (gridW >= gridH) gridW = Math.floor(maxPatches / gridH);
+            else gridH = Math.floor(maxPatches / gridW);
+        }
+        return {
+            targetW: width >= patchSize ? gridW * patchSize : width,
+            targetH: height >= patchSize ? gridH * patchSize : height,
+            needsResize: overBudget,
+        };
+    }
+
+    async function prepareUploadFileMainThread(file) {
+        if (file.type === "image/jpeg" && file.size <= 6 * 1024 * 1024) {
+            // Vérifie seulement les dimensions si le fichier est gros (> 2 Mio) pour éviter d'envoyer un scan 30 Mpx.
+            if (file.size <= 2 * 1024 * 1024) return file;
+        }
         try {
             const bitmap = typeof createImageBitmap === "function" ? await createImageBitmap(file) : null;
             const width = bitmap ? bitmap.width : 0;
@@ -449,26 +491,172 @@ function portableEvents(file, display) {
                 bitmap?.close?.();
                 return file;
             }
-            const budget = qwen3kCropPixels * (width > height ? 2 / 1.03 : 1);
-            if (width * height <= budget * 1.15) {
+            const {targetW, targetH, needsResize} = computeTargetSize(width, height);
+            const skipJpeg = file.type === "image/jpeg" && !needsResize && file.size <= 6 * 1024 * 1024;
+            const skipLossless = file.type !== "image/jpeg" && !needsResize && file.size <= 512 * 1024;
+            if (skipJpeg || skipLossless) {
                 bitmap.close();
                 return file;
             }
-            const scale = Math.sqrt(budget / (width * height));
-            const targetW = Math.max(1, Math.round(width * scale));
-            const targetH = Math.max(1, Math.round(height * scale));
             const canvas = document.createElement("canvas");
             canvas.width = targetW;
             canvas.height = targetH;
             const ctx = canvas.getContext("2d");
             ctx.drawImage(bitmap, 0, 0, targetW, targetH);
             bitmap.close();
-            const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.92));
-            if (!blob || blob.size >= file.size) return file;
+            const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.90));
+            if (!blob || (!needsResize && blob.size >= file.size * 0.90) || (needsResize && blob.size >= file.size)) {
+                return file;
+            }
             return new File([blob], file.name.replace(/\.[^.]+$/, "") + ".jpg", {type: "image/jpeg"});
         } catch {
             return file;
         }
+    }
+
+    const prepPool = (() => {
+        if (typeof Worker === "undefined" || typeof OffscreenCanvas === "undefined" || typeof createImageBitmap !== "function") {
+            return null;
+        }
+        const workerSource = `
+            const patchSize = ${patchSize};
+            const maxPatches = ${maxPatches};
+            const qwen3kCropPixels = ${qwen3kCropPixels};
+            ${computeTargetSize.toString()}
+            self.onmessage = async ({data: {id, file}}) => {
+                try {
+                    if (file.type === "image/jpeg" && file.size <= 2 * 1024 * 1024) {
+                        self.postMessage({id, keepOriginal: true});
+                        return;
+                    }
+                    const bitmap = await createImageBitmap(file);
+                    const width = bitmap.width, height = bitmap.height;
+                    if (!width || !height) {
+                        bitmap.close();
+                        self.postMessage({id, keepOriginal: true});
+                        return;
+                    }
+                    const {targetW, targetH, needsResize} = computeTargetSize(width, height);
+                    const skipJpeg = file.type === "image/jpeg" && !needsResize && file.size <= 6 * 1024 * 1024;
+                    const skipLossless = file.type !== "image/jpeg" && !needsResize && file.size <= 512 * 1024;
+                    if (skipJpeg || skipLossless) {
+                        bitmap.close();
+                        self.postMessage({id, keepOriginal: true});
+                        return;
+                    }
+                    const canvas = new OffscreenCanvas(targetW, targetH);
+                    const ctx = canvas.getContext("2d");
+                    ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+                    bitmap.close();
+                    const blob = await canvas.convertToBlob({type: "image/jpeg", quality: 0.90});
+                    if (!blob || (!needsResize && blob.size >= file.size * 0.90) || (needsResize && blob.size >= file.size)) {
+                        self.postMessage({id, keepOriginal: true});
+                        return;
+                    }
+                    self.postMessage({id, blob});
+                } catch {
+                    self.postMessage({id, keepOriginal: true});
+                }
+            };
+        `;
+        try {
+            const url = URL.createObjectURL(new Blob([workerSource], {type: "application/javascript"}));
+            const workers = Array.from({length: prepPoolSize}, () => {
+                const w = new Worker(url);
+                return {worker: w, busy: false, pending: null};
+            });
+            URL.revokeObjectURL(url);
+            const queue = [];
+            let nextId = 1;
+            function dispatch() {
+                for (const slot of workers) {
+                    if (slot.busy || !queue.length) continue;
+                    const item = queue.shift();
+                    item.cleanup?.();
+                    if (item.signal?.aborted) {
+                        item.reject(item.signal.reason);
+                        continue;
+                    }
+                    slot.busy = true;
+                    slot.pending = item;
+                    slot.worker.postMessage({id: item.id, file: item.file});
+                }
+            }
+            for (const slot of workers) {
+                slot.worker.onmessage = ({data}) => {
+                    const item = slot.pending;
+                    slot.pending = null;
+                    slot.busy = false;
+                    if (item) {
+                        if (data.keepOriginal || !data.blob) item.resolve(item.file);
+                        else item.resolve(new File([data.blob], item.file.name.replace(/\.[^.]+$/, "") + ".jpg", {type: "image/jpeg"}));
+                    }
+                    dispatch();
+                };
+                slot.worker.onerror = () => {
+                    const item = slot.pending;
+                    slot.pending = null;
+                    slot.busy = false;
+                    if (item) item.resolve(item.file);
+                    dispatch();
+                };
+            }
+            return {
+                run(file, signal) {
+                    if (signal?.aborted) return Promise.reject(signal.reason);
+                    return new Promise((resolve, reject) => {
+                        const item = {id: nextId++, file, signal, resolve, reject, cleanup: null};
+                        if (signal) {
+                            const onAbort = () => {
+                                const idx = queue.indexOf(item);
+                                if (idx !== -1) {
+                                    queue.splice(idx, 1);
+                                    reject(signal.reason);
+                                }
+                            };
+                            signal.addEventListener("abort", onAbort, {once: true});
+                            item.cleanup = () => signal.removeEventListener("abort", onAbort);
+                        }
+                        queue.push(item);
+                        dispatch();
+                    });
+                },
+            };
+        } catch {
+            return null;
+        }
+    })();
+
+    let mainThreadPrepInFlight = 0;
+    const mainThreadPrepQueue = [];
+    function runMainThreadPrep(file, signal) {
+        if (signal?.aborted) return Promise.reject(signal.reason);
+        return new Promise((resolve, reject) => {
+            const run = () => {
+                if (signal?.aborted) { reject(signal.reason); return; }
+                mainThreadPrepInFlight++;
+                prepareUploadFileMainThread(file).then(resolve, reject).finally(() => {
+                    mainThreadPrepInFlight--;
+                    const next = mainThreadPrepQueue.shift();
+                    if (next) next();
+                });
+            };
+            if (mainThreadPrepInFlight < prepPoolSize) run();
+            else mainThreadPrepQueue.push(run);
+        });
+    }
+
+    function prepareJob(job) {
+        if (!job.prepPromise) {
+            job.prepPromise = (prepPool
+                ? prepPool.run(job.file, job.controller.signal)
+                : runMainThreadPrep(job.file, job.controller.signal)
+            ).catch(error => {
+                job.prepPromise = null;
+                throw error;
+            });
+        }
+        return job.prepPromise;
     }
 
     async function transcribe(job) {
@@ -496,12 +684,14 @@ function portableEvents(file, display) {
             const portable = typeof openPortableTranscription === "function";
             let uploadFile;
             let response;
+            phase = "Préparation";
+            pending();
+            uploadFile = await prepareJob(job);
+            signal.throwIfAborted();
+            phase = "File d'envoi";
+            pending();
             await acquireUploadSlot(signal);
             try {
-                phase = "Préparation";
-                pending();
-                uploadFile = await prepareUploadFile(job.file);
-                signal.throwIfAborted();
                 phase = "Envoi";
                 pending();
                 response = portable ? await openPortableTranscription(uploadFile, signal)
@@ -510,7 +700,9 @@ function portableEvents(file, display) {
                         headers: {"Content-Type": uploadFile.type || job.mime},
                     });
             } finally {
+                job.uploaded = true;
                 releaseUploadSlot();
+                pump();
             }
             if (!response.ok) throw new Error(await response.text() || `Erreur HTTP ${response.status}`);
             let complete = false;
