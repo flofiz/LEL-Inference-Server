@@ -146,14 +146,14 @@ class TestStreamEndpoint:
     def test_shape_chunks_have_valid_structure(self, stream_response_lines):
         shape_chunks = [
             c for c in stream_response_lines
-            if "metadata" not in c
+            if "metadata" not in c and "structure" not in c
         ]
         assert len(shape_chunks) > 0, "Aucun chunk de type shape reçu"
         for shape in shape_chunks:
             _assert_shape(shape)
 
     def test_perplexities_are_non_negative(self, stream_response_lines):
-        shape_chunks = [c for c in stream_response_lines if "metadata" not in c]
+        shape_chunks = [c for c in stream_response_lines if "metadata" not in c and "structure" not in c]
         for shape in shape_chunks:
             assert shape["char_perplexity"] >= 0, \
                 f"char_perplexity négatif : {shape['char_perplexity']}"
@@ -261,7 +261,7 @@ class TestStreamNonStreamConsistency:
             )
 
     def test_same_number_of_shapes(self, stream_response_lines, non_stream_response):
-        stream_shapes = [c for c in stream_response_lines if "metadata" not in c]
+        stream_shapes = [c for c in stream_response_lines if "metadata" not in c and "structure" not in c]
         non_stream_shapes = non_stream_response["shapes"]
         assert len(stream_shapes) == len(non_stream_shapes), (
             f"Nombre de shapes différent — stream : {len(stream_shapes)}, "
@@ -270,7 +270,7 @@ class TestStreamNonStreamConsistency:
 
     def test_same_labels(self, stream_response_lines, non_stream_response):
         stream_labels = sorted(
-            c["label"] for c in stream_response_lines if "metadata" not in c
+            c["label"] for c in stream_response_lines if "metadata" not in c and "structure" not in c
         )
         non_stream_labels = sorted(s["label"] for s in non_stream_response["shapes"])
         assert stream_labels == non_stream_labels, (
@@ -281,7 +281,7 @@ class TestStreamNonStreamConsistency:
 
     def test_shape_perplexities_match(self, stream_response_lines, non_stream_response):
         stream_shapes = self._sorted_shapes(
-            [c for c in stream_response_lines if "metadata" not in c]
+            [c for c in stream_response_lines if "metadata" not in c and "structure" not in c]
         )
         non_stream_shapes = self._sorted_shapes(non_stream_response["shapes"])
         for i, (s, ns) in enumerate(zip(stream_shapes, non_stream_shapes)):

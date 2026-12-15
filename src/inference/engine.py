@@ -295,11 +295,12 @@ class HTREngine:
             return sem
         return cached[1]
 
-    async def _prepare_inputs_async(self, contents, prompt, *, qwen_version="qwen35", return_size=False):
+    async def _prepare_inputs_async(self, contents, prompt, *, qwen_version="qwen35", return_size=False, split=True):
         preprocessing_mod = sys.modules.get("processing.preprocessing")
         if preprocessing_mod is None:
             import processing.preprocessing as preprocessing_mod
 
+        split_kwargs = {} if split else {"split": False}
         tokenizer = self.engine.get_tokenizer()
         async with self._get_loop_semaphore("_prep_sem", 8):
             if return_size and hasattr(preprocessing_mod, "get_inputs_and_size_async"):
@@ -307,14 +308,14 @@ class HTREngine:
                 return await preprocessing_mod.get_inputs_and_size_async(
                     contents, tokenizer, prompt, SYSTEM,
                     qwen_version=qwen_version, enable_thinking=self.enable_thinking,
-                    text_prompt=text_prompt, **self.image_settings,
+                    text_prompt=text_prompt, **self.image_settings, **split_kwargs,
                 )
             if hasattr(preprocessing_mod, "get_inputs_async"):
                 text_prompt = self._get_cached_prompt_text(tokenizer, prompt, qwen_version=qwen_version)
                 crops = await preprocessing_mod.get_inputs_async(
                     contents, tokenizer, prompt, SYSTEM,
                     qwen_version=qwen_version, enable_thinking=self.enable_thinking,
-                    text_prompt=text_prompt, **self.image_settings,
+                    text_prompt=text_prompt, **self.image_settings, **split_kwargs,
                 )
                 return (crops, None) if return_size else crops
             # Compatible fallback for unit tests that monkeypatch a sync SimpleNamespace(get_inputs=...).
@@ -324,7 +325,7 @@ class HTREngine:
                 lambda: list(preprocessing_mod.get_inputs(
                     contents, tokenizer, prompt, SYSTEM,
                     qwen_version=qwen_version, enable_thinking=self.enable_thinking,
-                    **self.image_settings,
+                    **self.image_settings, **split_kwargs,
                 )),
             )
             return (crops, None) if return_size else crops
@@ -475,12 +476,26 @@ class HTREngine:
     async def may_abort_request(self, request_id) -> None:
         await self.engine.abort(request_id)
 
+    @staticmethod
+    def _is_truthy(value) -> bool:
+        return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
     async def _read_upload(self, request):
         form = await request.form()
         image = form["image"]
         contents = await image.read()
         self.logger.info("%s", image.filename)
         return contents
+
+    async def _read_upload_and_split(self, request):
+        form = await request.form()
+        image = form["image"]
+        contents = await image.read()
+        self.logger.info("%s", image.filename)
+        query_flag = getattr(request, "query_params", {}).get("single_page")
+        form_flag = form.get("single_page")
+        single_page = self._is_truthy(form_flag) or self._is_truthy(query_flag)
+        return contents, not single_page
 
     async def _read_image(self, request):
         contents = await self._read_upload(request)
@@ -500,15 +515,18 @@ class HTREngine:
             contents, metadata = await self._read_image(request)
             read_s = time.perf_counter() - read_start
             prep_start = time.perf_counter()
-            crops = await self._prepare_inputs_async(contents, prompt, qwen_version=qwen_version)
+            query_flag = getattr(request, "query_params", {}).get("single_page") if request is not None else None
+            crops = await self._prepare_inputs_async(
+                contents, prompt, qwen_version=qwen_version, split=not self._is_truthy(query_flag),
+            )
             prep_s = time.perf_counter() - prep_start
             return contents, metadata, crops, read_s, prep_s
 
-        contents = await self._read_upload(request)
+        contents, split = await self._read_upload_and_split(request)
         read_s = time.perf_counter() - read_start
         prep_start = time.perf_counter()
         crops, size = await self._prepare_inputs_async(
-            contents, prompt, qwen_version=qwen_version, return_size=True,
+            contents, prompt, qwen_version=qwen_version, return_size=True, split=split,
         )
         if size is None:
             def image_size():

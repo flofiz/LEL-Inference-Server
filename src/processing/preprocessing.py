@@ -80,9 +80,9 @@ def reshape_image(image, qwen_version="qwen25", *, patch_size=None, max_patches=
     return image, ratios
 
 
-def cut_image(image):
+def cut_image(image, split=True):
     width, height = image.size
-    if width > height:
+    if split and width > height:
         milieu = width / 2
         split_left = int(milieu * 1.05)
         split_right = int(milieu * 0.95)
@@ -116,21 +116,21 @@ def render_chat_prompt(tokenizer, PROMPT, SYSTEM, qwen_version="qwen25", enable_
     )
 
 
-def _decode_and_split_bytes_with_size(image_bytes):
+def _decode_and_split_bytes_with_size(image_bytes, split=True):
     with Image.open(BytesIO(image_bytes)) as opened:
         rgb_image = opened.convert("RGB")
-    crops, offsets = cut_image(rgb_image)
+    crops, offsets = cut_image(rgb_image, split=split)
     return crops, offsets, rgb_image.size
 
 
-def _decode_and_split_bytes(image_bytes):
-    crops, offsets, _ = _decode_and_split_bytes_with_size(image_bytes)
+def _decode_and_split_bytes(image_bytes, split=True):
+    crops, offsets, _ = _decode_and_split_bytes_with_size(image_bytes, split=split)
     return crops, offsets
 
 
-def _iter_resized_crops(image, qwen_version="qwen25", *, patch_size=None, max_patches=None):
+def _iter_resized_crops(image, qwen_version="qwen25", *, patch_size=None, max_patches=None, split=True):
     image = image.convert("RGB")
-    images, offsets = cut_image(image)
+    images, offsets = cut_image(image, split=split)
     for crop, offset in zip(images, offsets):
         resized, ratios = reshape_image(
             crop, qwen_version, patch_size=patch_size, max_patches=max_patches
@@ -138,9 +138,9 @@ def _iter_resized_crops(image, qwen_version="qwen25", *, patch_size=None, max_pa
         yield resized, ratios, offset
 
 
-def prepare_image(image, qwen_version="qwen25", *, patch_size=None, max_patches=None):
+def prepare_image(image, qwen_version="qwen25", *, patch_size=None, max_patches=None, split=True):
     for crop, ratios, offset in _iter_resized_crops(
-        image, qwen_version, patch_size=patch_size, max_patches=max_patches
+        image, qwen_version, patch_size=patch_size, max_patches=max_patches, split=split
     ):
         buffered = BytesIO()
         crop.save(buffered, format="JPEG")
@@ -169,13 +169,14 @@ def get_inputs(
     patch_size=None,
     max_patches=None,
     text_prompt=None,
+    split=True,
 ):
     pil_image = Image.open(BytesIO(image))
     settings = image_settings(qwen_version, patch_size=patch_size, max_patches=max_patches)
     rendered_prompt = text_prompt or render_chat_prompt(
         tokenizer, PROMPT, SYSTEM, qwen_version=qwen_version, enable_thinking=enable_thinking
     )
-    for crop, ratios, offset in _iter_resized_crops(pil_image, qwen_version, **settings):
+    for crop, ratios, offset in _iter_resized_crops(pil_image, qwen_version, split=split, **settings):
         yield _build_engine_dict(crop, rendered_prompt), ratios, offset
 
 
@@ -190,12 +191,17 @@ async def get_inputs_and_size_async(
     patch_size=None,
     max_patches=None,
     text_prompt=None,
+    split=True,
 ):
     """Decode once, extract `(width, height)`, and resize all page crops concurrently."""
     settings = image_settings(qwen_version, patch_size=patch_size, max_patches=max_patches)
     loop = asyncio.get_running_loop()
-    raw_crops, offsets, image_size = await loop.run_in_executor(
-        _PREPROCESS_EXECUTOR, _decode_and_split_bytes_with_size, image
+    raw_crops, offsets, image_size = await (
+        loop.run_in_executor(_PREPROCESS_EXECUTOR, _decode_and_split_bytes_with_size, image)
+        if split
+        else loop.run_in_executor(
+            _PREPROCESS_EXECUTOR, lambda: _decode_and_split_bytes_with_size(image, split=False)
+        )
     )
     rendered_prompt = text_prompt
     if rendered_prompt is None:
@@ -233,11 +239,12 @@ async def get_inputs_async(
     patch_size=None,
     max_patches=None,
     text_prompt=None,
+    split=True,
 ):
     """Decode once and resize all page crops concurrently across the preprocess thread pool."""
     crops, _ = await get_inputs_and_size_async(
         image, tokenizer, PROMPT, SYSTEM,
         qwen_version=qwen_version, enable_thinking=enable_thinking,
-        patch_size=patch_size, max_patches=max_patches, text_prompt=text_prompt,
+        patch_size=patch_size, max_patches=max_patches, text_prompt=text_prompt, split=split,
     )
     return crops

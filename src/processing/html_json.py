@@ -574,7 +574,8 @@ async def stream_html_as_json(
             "char_perplexity": math.exp(-total_char_lp / total_char_cnt) if total_char_cnt > 0 else 0,
         }
         structure = {"version": 1, "pages": page_structures}
-        yield encode({"metadata": {"metrics": final_metrics, "structure": structure}})
+        yield encode({"structure": structure})
+        yield encode({"metadata": {"metrics": final_metrics}})
     finally:
         for task in tasks:
             task.cancel()

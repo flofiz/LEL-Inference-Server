@@ -141,14 +141,15 @@ def test_stream_and_collect_html_as_json_consistency():
     assert len(collected["structure"]["pages"]) == 2
 
     assert stream_lines[0] == {"metadata": metadata}
-    stream_shapes = [item for item in stream_lines if "metadata" not in item]
+    stream_shapes = [item for item in stream_lines if "metadata" not in item and "structure" not in item]
+    structure_chunk = stream_lines[-2]
     final_meta = stream_lines[-1]["metadata"]
     assert sorted(s["label"] for s in stream_shapes) == ["Ligne droite", "Ligne gauche"]
-    assert "structure" in final_meta
+    assert "structure" in structure_chunk
     assert "metrics" in final_meta
 
     # Even if crop1 arrived before crop0 in stream, shapeIndex in structure must map to stream_shapes!
-    stream_pages = final_meta["structure"]["pages"]
+    stream_pages = structure_chunk["structure"]["pages"]
     assert "Ligne gauche" in reconstruct_html_fragment(stream_pages[0], stream_shapes)
     assert "Ligne droite" in reconstruct_html_fragment(stream_pages[1], stream_shapes)
 

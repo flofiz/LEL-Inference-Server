@@ -74,6 +74,10 @@
                 <option value="0.75">JPEG 75%</option>
             </select>
         </label>
+        <label style="font-size:12px;display:inline-flex;align-items:center;gap:5px;cursor:pointer" title="Ne pas découper les images au format paysage en deux pages">
+            <input id="single-page" type="checkbox">
+            Page simple
+        </label>
         <a class="action" id="save" hidden>Télécharger l’aperçu</a>
         <a class="action" id="online" href="https://lel.cotedor.fr/demo" hidden>Ouvrir la démo en ligne</a>
     </div>
@@ -97,9 +101,10 @@ const allowedTags = new Set("p h1 h2 h3 h4 h5 h6 span table caption thead tbody 
 const tagTypes = {aside: "aside", signature: "signature", page_number: "page-number", table: "table",
     h1: "heading", h2: "heading", h3: "heading", h4: "heading", h5: "heading", h6: "heading"};
 
-async function openPortableTranscription(file, signal) {
+async function openPortableTranscription(file, signal, options = {}) {
     const form = new FormData();
     form.append("image", file);
+    if (options.singlePage) form.append("single_page", "1");
     let response;
     try {
         const endpoint = location.origin === new URL(publicStream).origin ? new URL(publicStream).pathname : publicStream;
@@ -239,6 +244,7 @@ function portableEvents(file, display) {
     const status = document.querySelector("#status");
     const queueStats = document.querySelector("#queue-stats");
     const jpegQuality = document.querySelector("#jpeg-quality");
+    const singlePageToggle = document.querySelector("#single-page");
     const save = document.querySelector("#save");
     if (location.protocol === "file:") document.querySelector("#online").hidden = false;
     const mimeByExtension = {jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp"};
@@ -492,8 +498,8 @@ function portableEvents(file, display) {
         uploadsInFlight = Math.max(0, uploadsInFlight - 1);
     }
 
-    function computeTargetSize(width, height) {
-        const isDouble = width > height;
+    function computeTargetSize(width, height, singlePage = false) {
+        const isDouble = !singlePage && width > height;
         if (isDouble) {
             const budget = qwen3kCropPixels * (2 / 1.03);
             if (width * height <= budget * 1.15) {
@@ -521,7 +527,7 @@ function portableEvents(file, display) {
         };
     }
 
-    async function prepareUploadFileMainThread(file, quality) {
+    async function prepareUploadFileMainThread(file, quality, singlePage = false) {
         if (quality === "off") return file;
         const q = Number(quality) || 0.90;
         if (file.type === "image/jpeg" && file.size <= 2 * 1024 * 1024) return file;
@@ -533,7 +539,7 @@ function portableEvents(file, display) {
                 bitmap?.close?.();
                 return file;
             }
-            const {targetW, targetH, needsResize} = computeTargetSize(width, height);
+            const {targetW, targetH, needsResize} = computeTargetSize(width, height, singlePage);
             const skipJpeg = file.type === "image/jpeg" && !needsResize && file.size <= 6 * 1024 * 1024;
             const skipLossless = file.type !== "image/jpeg" && !needsResize && file.size <= 512 * 1024;
             if (skipJpeg || skipLossless) {
@@ -565,7 +571,7 @@ function portableEvents(file, display) {
             const maxPatches = ${maxPatches};
             const qwen3kCropPixels = ${qwen3kCropPixels};
             ${computeTargetSize.toString()}
-            self.onmessage = async ({data: {id, file, quality}}) => {
+            self.onmessage = async ({data: {id, file, quality, singlePage}}) => {
                 try {
                     if (quality === "off") {
                         self.postMessage({id, keepOriginal: true});
@@ -583,7 +589,7 @@ function portableEvents(file, display) {
                         self.postMessage({id, keepOriginal: true});
                         return;
                     }
-                    const {targetW, targetH, needsResize} = computeTargetSize(width, height);
+                    const {targetW, targetH, needsResize} = computeTargetSize(width, height, Boolean(singlePage));
                     const skipJpeg = file.type === "image/jpeg" && !needsResize && file.size <= 6 * 1024 * 1024;
                     const skipLossless = file.type !== "image/jpeg" && !needsResize && file.size <= 512 * 1024;
                     if (skipJpeg || skipLossless) {
@@ -626,7 +632,7 @@ function portableEvents(file, display) {
                     }
                     slot.busy = true;
                     slot.pending = item;
-                    slot.worker.postMessage({id: item.id, file: item.file, quality: item.quality});
+                    slot.worker.postMessage({id: item.id, file: item.file, quality: item.quality, singlePage: item.singlePage});
                 }
             }
             for (const slot of workers) {
@@ -649,10 +655,10 @@ function portableEvents(file, display) {
                 };
             }
             return {
-                run(file, quality, signal) {
+                run(file, quality, singlePage, signal) {
                     if (signal?.aborted) return Promise.reject(signal.reason);
                     return new Promise((resolve, reject) => {
-                        const item = {id: nextId++, file, quality, signal, resolve, reject, cleanup: null};
+                        const item = {id: nextId++, file, quality, singlePage, signal, resolve, reject, cleanup: null};
                         if (signal) {
                             const onAbort = () => {
                                 const idx = queue.indexOf(item);
@@ -676,13 +682,13 @@ function portableEvents(file, display) {
 
     let mainThreadPrepInFlight = 0;
     const mainThreadPrepQueue = [];
-    function runMainThreadPrep(file, quality, signal) {
+    function runMainThreadPrep(file, quality, singlePage, signal) {
         if (signal?.aborted) return Promise.reject(signal.reason);
         return new Promise((resolve, reject) => {
             const run = () => {
                 if (signal?.aborted) { reject(signal.reason); return; }
                 mainThreadPrepInFlight++;
-                prepareUploadFileMainThread(file, quality).then(resolve, reject).finally(() => {
+                prepareUploadFileMainThread(file, quality, singlePage).then(resolve, reject).finally(() => {
                     mainThreadPrepInFlight--;
                     const next = mainThreadPrepQueue.shift();
                     if (next) next();
@@ -696,13 +702,14 @@ function portableEvents(file, display) {
     function prepareJob(job) {
         if (!job.prepPromise) {
             const quality = jpegQuality.value;
+            if (typeof job.singlePage !== "boolean") job.singlePage = Boolean(singlePageToggle?.checked);
             if (quality === "off") {
                 job.prepPromise = Promise.resolve(job.file);
                 return job.prepPromise;
             }
             job.prepPromise = (prepPool
-                ? prepPool.run(job.file, quality, job.controller.signal)
-                : runMainThreadPrep(job.file, quality, job.controller.signal)
+                ? prepPool.run(job.file, quality, job.singlePage, job.controller.signal)
+                : runMainThreadPrep(job.file, quality, job.singlePage, job.controller.signal)
             ).catch(error => {
                 job.prepPromise = null;
                 throw error;
@@ -750,8 +757,11 @@ function portableEvents(file, display) {
                 job.stage = "uploading";
                 phase = "Envoi";
                 pending();
-                response = portable ? await openPortableTranscription(uploadFile, signal)
-                    : await fetch("/transcribe", {
+                const singlePage = typeof job.singlePage === "boolean"
+                    ? job.singlePage
+                    : Boolean(singlePageToggle?.checked);
+                response = portable ? await openPortableTranscription(uploadFile, signal, {singlePage})
+                    : await fetch(singlePage ? "/transcribe?single_page=1" : "/transcribe", {
                         method: "POST", body: uploadFile, signal,
                         headers: {"Content-Type": uploadFile.type || job.mime},
                     });
