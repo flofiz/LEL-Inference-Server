@@ -211,3 +211,17 @@ reconstructFromJson(data).then(res => {{
     assert 'data-segment="1-1"' in result["viewerHtml"]
     assert 'Ligne un' in result["viewerHtml"]
     assert '<p><span coord="100,100,500,150,0">Ligne un</span></p>' in result["rawHtml"]
+
+    # Also verify flat points [x1, y1, x2, y2, ...] (e.g. after points.flat() on client)
+    flat_json = json.loads(json.dumps(sample_json))
+    flat_json["shapes"][0]["points"] = [80, 60, 400, 60, 400, 90, 80, 90]
+    flat_runner = f"""
+{js_helpers}
+reconstructFromJson({json.dumps(flat_json)}).then(res => {{
+    console.log(JSON.stringify(res));
+}});
+"""
+    flat_proc = subprocess.run([node, "-e", flat_runner], capture_output=True, text=True, check=True)
+    flat_result = json.loads(flat_proc.stdout)
+    assert flat_result["segmentCount"] == 1
+    assert 'data-segment="1-1"' in flat_result["viewerHtml"]

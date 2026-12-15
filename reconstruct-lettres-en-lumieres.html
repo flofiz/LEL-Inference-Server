@@ -235,14 +235,26 @@ function loadImageDimensions(dataUrl) {
 function shapeBbox(points) {
     if (!Array.isArray(points) || points.length === 0) return null;
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    for (const pt of points) {
-        if (!Array.isArray(pt) || pt.length < 2) continue;
-        const x = Number(pt[0]), y = Number(pt[1]);
-        if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    const addPoint = (rawX, rawY) => {
+        const x = Number(rawX), y = Number(rawY);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
         if (x < minX) minX = x;
         if (y < minY) minY = y;
         if (x > maxX) maxX = x;
         if (y > maxY) maxY = y;
+    };
+    if (typeof points[0] === "number") {
+        for (let i = 0; i + 1 < points.length; i += 2) {
+            addPoint(points[i], points[i + 1]);
+        }
+    } else {
+        for (const pt of points) {
+            if (Array.isArray(pt) && pt.length >= 2) {
+                addPoint(pt[0], pt[1]);
+            } else if (pt && typeof pt === "object" && "x" in pt && "y" in pt) {
+                addPoint(pt.x, pt.y);
+            }
+        }
     }
     if (!Number.isFinite(minX)) return null;
     return [minX, minY, maxX, maxY];
