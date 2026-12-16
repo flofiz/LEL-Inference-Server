@@ -12,7 +12,9 @@ from fastapi import BackgroundTasks
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse, Response
-from inference.rswa_policy import assert_config, assert_vision_config, discover, engine_options
+from inference.rswa_policy import (
+    apply_config_window, assert_config, assert_vision_config, discover, engine_options, with_window,
+)
 
 QWEN_VERSION = "qwen35"
 
@@ -66,7 +68,7 @@ guided_regex = rf"```tsv\n{LINE}+```"
 class HTREngine:
     def __init__(self, name, *, require_rswa=False, standard_mtp=False, enable_thinking=False,
                  stat_loggers=None, mtp_tokens=1, patch_size=None, max_patches=None,
-                 benchmark_diagnostics=False, **kwargs):
+                 benchmark_diagnostics=False, rswa_window=None, **kwargs):
         """
         Construct a VLLM deployment.
 
@@ -105,6 +107,11 @@ class HTREngine:
         self.image_settings = image_settings(QWEN_VERSION, patch_size=patch_size, max_patches=max_patches)
         self.logger = logging.getLogger("ray.serve")
         self.rswa_policy = discover(kwargs["model"])
+        self._rswa_window_override = rswa_window
+        if rswa_window is not None:
+            if self.rswa_policy is None:
+                raise ValueError("rswa_window requires an RSWA checkpoint")
+            self.rswa_policy = with_window(self.rswa_policy, rswa_window)
         if type(benchmark_diagnostics) is not bool or (benchmark_diagnostics and self.rswa_policy is None):
             raise ValueError("benchmark_diagnostics must be a boolean and requires RSWA")
         self.benchmark_diagnostics = benchmark_diagnostics
@@ -181,6 +188,8 @@ class HTREngine:
             )
         else:
             config = args.create_engine_config()
+            if self._rswa_window_override is not None:
+                apply_config_window(config, self.rswa_policy.window)
             assert_config(config, self.rswa_policy.window, is_pbd=self.is_pbd)
             backend, _ = assert_vision_config(config, is_pbd=self.is_pbd, expected_graph=self.vision_graph)
             if backend != self.vision_backend:

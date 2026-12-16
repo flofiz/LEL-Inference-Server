@@ -8,6 +8,8 @@ gpu_memory_utilization = 0.90
 enable_chunked_prefill = true
 limit_mm_per_prompt = { image = 1, video = 0 }
 require_rswa = true
+# Taille de la fenêtre RSWA (entier positif). Par défaut, utilise celle du manifeste du checkpoint.
+# rswa_window = 512
 # Modèle 3K non-pruné (14/12/2026 v4) : K=3 + max_num_seqs=160 (0 préemption, <44 GiB sur A40 ECC, pages blanches 48/48, C_03005 10/10, 403p macro_f1 0.8514 / civil 716/720, ASE COMPLET 12/15 0.9976 F1) ; ou K=1 + max_num_seqs=256.
 mtp_tokens = 3
 enable_thinking = false

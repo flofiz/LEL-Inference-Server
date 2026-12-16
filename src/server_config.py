@@ -36,6 +36,8 @@ def load_engine_args(root=ROOT, environ=None):
         args["model"] = env["HTR_MODEL_PATH"]
     if "HTR_REQUIRE_RSWA" in env:
         args["require_rswa"] = env["HTR_REQUIRE_RSWA"] != "0"
+    if "HTR_RSWA_WINDOW" in env:
+        args["rswa_window"] = int(env["HTR_RSWA_WINDOW"])
     if "HTR_MTP_TOKENS" in env:
         args["mtp_tokens"] = int(env["HTR_MTP_TOKENS"])
     if "HTR_ENABLE_THINKING" in env:
@@ -46,6 +48,8 @@ def load_engine_args(root=ROOT, environ=None):
     for flag in ("require_rswa", "enable_thinking"):
         if type(args.get(flag)) is not bool:
             raise ValueError(f"[engine] {flag} must be a TOML boolean")
+    if "rswa_window" in args and (type(args["rswa_window"]) is not int or args["rswa_window"] < 1):
+        raise ValueError("[engine] rswa_window must be a positive integer")
     if type(args.get("mtp_tokens")) is not int or args["mtp_tokens"] not in (1, 3):
         raise ValueError("[engine] mtp_tokens must be 1 or 3")
     args.setdefault("standard_mtp", "Qwen3.5" in args["model"])

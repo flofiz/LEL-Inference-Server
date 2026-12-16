@@ -2,7 +2,7 @@
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 
@@ -29,6 +29,28 @@ class Policy:
     @property
     def is_pbd(self):
         return self.box_position is not None
+
+
+def with_window(policy, window):
+    """Return policy with an overridden positive integer RSWA window."""
+    if window is None:
+        return policy
+    if type(window) is not int or window < 1:
+        raise ValueError("RSWA window must be a positive integer")
+    return replace(policy, window=window)
+
+
+def apply_config_window(config, window):
+    """Override rswa_window on loaded target and draft model configs."""
+    models = [config.model_config]
+    spec = getattr(config, "speculative_config", None)
+    if spec is not None and getattr(spec, "draft_model_config", None) is not None:
+        models.append(spec.draft_model_config)
+    for model in models:
+        model.rswa_window = window
+        for hf in (getattr(model, "hf_config", None), getattr(model, "hf_text_config", None)):
+            if hf is not None:
+                hf.rswa_window = window
 
 
 def architectures(is_pbd):

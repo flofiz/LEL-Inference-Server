@@ -58,3 +58,27 @@ def test_invalid_preprocessing_setting(config, tmp_path, entry, field):
     (tmp_path / "server.local.toml").write_text(f"[preprocessing]\n{entry}\n")
     with pytest.raises(ValueError, match=field):
         load(tmp_path, {})
+
+
+def test_rswa_window_override_and_env(config, tmp_path):
+    root, load = config
+    (tmp_path / "server.toml").write_bytes((root / "server.toml").read_bytes())
+    assert "rswa_window" not in load(tmp_path, {})
+
+    (tmp_path / "server.local.toml").write_text("[engine]\nrswa_window = 256\n")
+    assert load(tmp_path, {})["rswa_window"] == 256
+    assert load(tmp_path, {"HTR_RSWA_WINDOW": "1024"})["rswa_window"] == 1024
+
+
+@pytest.mark.parametrize("entry", [
+    "rswa_window = 0",
+    "rswa_window = -1",
+    "rswa_window = true",
+    'rswa_window = "512"',
+])
+def test_invalid_rswa_window_setting(config, tmp_path, entry):
+    root, load = config
+    (tmp_path / "server.toml").write_bytes((root / "server.toml").read_bytes())
+    (tmp_path / "server.local.toml").write_text(f"[engine]\n{entry}\n")
+    with pytest.raises(ValueError, match="rswa_window"):
+        load(tmp_path, {})

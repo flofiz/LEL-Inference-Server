@@ -369,6 +369,31 @@ def test_pbd_engine_applies_optimal_env_defaults(rswa_policy, monkeypatch, expor
         "mode": "none", "halo_skip_enabled": False,
     }
 
+    htr_custom = engine_mod.HTREngine(
+        "test", model=str(directory), mtp_tokens=3, require_rswa=True, rswa_window=256,
+    )
+    assert htr_custom.rswa_policy.window == 256
+    assert FakeConfig.model_config.rswa_window == 256
+    assert FakeConfig.speculative_config.draft_model_config.rswa_window == 256
+
+
+def test_rswa_window_override_validation_and_non_rswa_rejection(rswa_policy, export, monkeypatch, tmp_path):
+    from inference import engine as engine_mod
+
+    write_export(*export)
+    policy = rswa_policy.discover(export[0])
+    assert rswa_policy.with_window(policy, None) is policy
+    assert rswa_policy.with_window(policy, 1024).window == 1024
+    for bad in (0, -4, True, "256"):
+        with pytest.raises(ValueError, match="positive integer"):
+            rswa_policy.with_window(policy, bad)
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "config.json").write_text('{"model_type": "qwen3_5"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="requires an RSWA checkpoint"):
+        engine_mod.HTREngine("test", model=str(plain), rswa_window=256)
+
 
 def test_render_inputs_for_engine_uses_parallel_render_cmpl_async(rswa_policy, monkeypatch):
     import asyncio
