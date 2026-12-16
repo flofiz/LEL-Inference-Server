@@ -47,10 +47,11 @@ def apply_config_window(config, window):
     if spec is not None and getattr(spec, "draft_model_config", None) is not None:
         models.append(spec.draft_model_config)
     for model in models:
-        model.rswa_window = window
         for hf in (getattr(model, "hf_config", None), getattr(model, "hf_text_config", None)):
             if hf is not None:
                 hf.rswa_window = window
+        if not isinstance(getattr(type(model), "rswa_window", None), property):
+            model.rswa_window = window
 
 
 def architectures(is_pbd):
@@ -143,7 +144,17 @@ def hf_override(policy, config):
     return config
 
 
-def engine_options(policy, kwargs, *, mtp_tokens=1):
+def pbd_hf_override(policy, config):
+    if getattr(config, "model_type", None) == "dummy_qwen3_5" and getattr(config, "architectures", None) == [""]:
+        return config
+    config.rswa_window = policy.window
+    text_config = getattr(config, "text_config", None)
+    if text_config is not None:
+        text_config.rswa_window = policy.window
+    return config
+
+
+def engine_options(policy, kwargs, *, mtp_tokens=1, override_window=False):
     if type(mtp_tokens) is not int or mtp_tokens not in MTP_SETTINGS:
         raise ValueError("RSWA supports MTP K=0, 1, 2 or 3")
     kwargs = dict(kwargs)
@@ -207,6 +218,8 @@ def engine_options(policy, kwargs, *, mtp_tokens=1):
     result = {**kwargs, **options}
     if not policy.is_pbd:
         result["hf_overrides"] = partial(hf_override, policy)
+    elif override_window:
+        result["hf_overrides"] = partial(pbd_hf_override, policy)
     return result
 
 

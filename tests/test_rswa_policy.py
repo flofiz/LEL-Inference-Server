@@ -395,6 +395,32 @@ def test_rswa_window_override_validation_and_non_rswa_rejection(rswa_policy, exp
         engine_mod.HTREngine("test", model=str(plain), rswa_window=256)
 
 
+def test_apply_config_window_supports_readonly_property(rswa_policy):
+    class ReadOnlyModelConfig:
+        def __init__(self, window):
+            self.hf_config = SimpleNamespace(rswa_window=window)
+            self.hf_text_config = SimpleNamespace(rswa_window=window)
+
+        @property
+        def rswa_window(self):
+            return self.hf_text_config.rswa_window
+
+    config = SimpleNamespace(
+        model_config=ReadOnlyModelConfig(512),
+        speculative_config=SimpleNamespace(draft_model_config=ReadOnlyModelConfig(512)),
+    )
+    rswa_policy.apply_config_window(config, 256)
+    assert config.model_config.rswa_window == 256
+    assert config.model_config.hf_config.rswa_window == 256
+    assert config.speculative_config.draft_model_config.rswa_window == 256
+
+    pbd_policy = rswa_policy.Policy(256, {}, box_position="post")
+    opts = rswa_policy.engine_options(pbd_policy, {}, override_window=True)
+    hf = SimpleNamespace(model_type="qwen3_5", architectures=[rswa_policy.PBD_TARGET], text_config=SimpleNamespace())
+    opts["hf_overrides"](hf)
+    assert hf.rswa_window == 256 and hf.text_config.rswa_window == 256
+
+
 def test_render_inputs_for_engine_uses_parallel_render_cmpl_async(rswa_policy, monkeypatch):
     import asyncio
     from types import ModuleType

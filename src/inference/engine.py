@@ -139,7 +139,10 @@ class HTREngine:
                     "QWEN35_VIT_SPARSE_JSON",
                     '{"mode":"none","halo_skip_enabled":false}',
                 )
-            kwargs = engine_options(self.rswa_policy, kwargs, mtp_tokens=mtp_tokens)
+            kwargs = engine_options(
+                self.rswa_policy, kwargs, mtp_tokens=mtp_tokens,
+                override_window=self._rswa_window_override is not None,
+            )
             os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
             if self.is_pbd:
                 import torch
