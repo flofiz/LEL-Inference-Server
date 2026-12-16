@@ -111,7 +111,14 @@ class HTREngine:
         if rswa_window is not None:
             if self.rswa_policy is None:
                 raise ValueError("rswa_window requires an RSWA checkpoint")
+            native_window = self.rswa_policy.window
             self.rswa_policy = with_window(self.rswa_policy, rswa_window)
+            if self.rswa_policy.window != native_window:
+                self.logger.warning(
+                    "Using non-native RSWA window %d (checkpoint native window is %d)",
+                    self.rswa_policy.window,
+                    native_window,
+                )
         if type(benchmark_diagnostics) is not bool or (benchmark_diagnostics and self.rswa_policy is None):
             raise ValueError("benchmark_diagnostics must be a boolean and requires RSWA")
         self.benchmark_diagnostics = benchmark_diagnostics

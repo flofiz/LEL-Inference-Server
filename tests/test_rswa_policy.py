@@ -262,7 +262,7 @@ def test_pbd_runtime_checks_native_capabilities(monkeypatch):
         pbd_runtime.verify_pbd_runtime(multi_step=True)
 
 
-def test_pbd_engine_applies_optimal_env_defaults(rswa_policy, monkeypatch, export):
+def test_pbd_engine_applies_optimal_env_defaults(rswa_policy, monkeypatch, export, caplog):
     from types import ModuleType
     from inference import engine as engine_mod, pbd_runtime
 
@@ -369,12 +369,15 @@ def test_pbd_engine_applies_optimal_env_defaults(rswa_policy, monkeypatch, expor
         "mode": "none", "halo_skip_enabled": False,
     }
 
-    htr_custom = engine_mod.HTREngine(
-        "test", model=str(directory), mtp_tokens=3, require_rswa=True, rswa_window=256,
-    )
+    import logging
+    with caplog.at_level(logging.WARNING, logger="ray.serve"):
+        htr_custom = engine_mod.HTREngine(
+            "test", model=str(directory), mtp_tokens=3, require_rswa=True, rswa_window=256,
+        )
     assert htr_custom.rswa_policy.window == 256
     assert FakeConfig.model_config.rswa_window == 256
     assert FakeConfig.speculative_config.draft_model_config.rswa_window == 256
+    assert "non-native RSWA window 256 (checkpoint native window is 512)" in caplog.text
 
 
 def test_rswa_window_override_validation_and_non_rswa_rejection(rswa_policy, export, monkeypatch, tmp_path):
