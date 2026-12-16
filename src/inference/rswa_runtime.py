@@ -15,7 +15,11 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import RSWAManager
 from vllm.v1.kv_cache_interface import MambaSpec, RSWASpec
 
-from inference.rswa_policy import PBD_TARGET, architectures, assert_config, assert_vision_config
+from inference.rswa_policy import (
+    PBD_TARGET, architectures, assert_config, assert_vision_config, install_rswa_window_property,
+)
+
+install_rswa_window_property()
 
 # EngineCore and GPU workers configure the vllm logger, not the root logger.
 logger = init_logger("vllm.rswa")

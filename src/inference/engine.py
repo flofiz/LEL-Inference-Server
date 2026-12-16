@@ -13,7 +13,8 @@ from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse, Response
 from inference.rswa_policy import (
-    apply_config_window, assert_config, assert_vision_config, discover, engine_options, with_window,
+    apply_config_window, assert_config, assert_vision_config, discover, engine_options,
+    install_rswa_window_property, with_window,
 )
 
 QWEN_VERSION = "qwen35"
@@ -199,6 +200,7 @@ class HTREngine:
         else:
             config = args.create_engine_config()
             if self._rswa_window_override is not None:
+                install_rswa_window_property()
                 apply_config_window(config, self.rswa_policy.window)
             assert_config(config, self.rswa_policy.window, is_pbd=self.is_pbd)
             backend, _ = assert_vision_config(config, is_pbd=self.is_pbd, expected_graph=self.vision_graph)

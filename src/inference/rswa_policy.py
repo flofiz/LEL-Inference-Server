@@ -40,6 +40,27 @@ def with_window(policy, window):
     return replace(policy, window=window)
 
 
+def install_rswa_window_property(model_config_cls=None):
+    """Allow hf_config/hf_text_config.rswa_window to override ModelConfig.rswa_window."""
+    if model_config_cls is None:
+        from vllm.config import ModelConfig as model_config_cls
+
+    prop = getattr(model_config_cls, "rswa_window", None)
+    if not isinstance(prop, property) or getattr(prop.fget, "_lel_rswa_override", False):
+        return
+    orig_fget = prop.fget
+
+    def _rswa_window(self):
+        for cfg in (getattr(self, "hf_text_config", None), getattr(self, "hf_config", None)):
+            val = getattr(cfg, "rswa_window", None)
+            if type(val) is int and val >= 1:
+                return val
+        return orig_fget(self)
+
+    _rswa_window._lel_rswa_override = True
+    model_config_cls.rswa_window = property(_rswa_window)
+
+
 def apply_config_window(config, window):
     """Override rswa_window on loaded target and draft model configs."""
     models = [config.model_config]

@@ -401,17 +401,22 @@ def test_rswa_window_override_validation_and_non_rswa_rejection(rswa_policy, exp
 def test_apply_config_window_supports_readonly_property(rswa_policy):
     class ReadOnlyModelConfig:
         def __init__(self, window):
-            self.hf_config = SimpleNamespace(rswa_window=window)
-            self.hf_text_config = SimpleNamespace(rswa_window=window)
+            self.hf_config = SimpleNamespace()
+            self.hf_text_config = SimpleNamespace()
+            self._native_window = window
 
         @property
         def rswa_window(self):
-            return self.hf_text_config.rswa_window
+            return self._native_window
 
     config = SimpleNamespace(
         model_config=ReadOnlyModelConfig(512),
         speculative_config=SimpleNamespace(draft_model_config=ReadOnlyModelConfig(512)),
     )
+    rswa_policy.install_rswa_window_property(ReadOnlyModelConfig)
+    rswa_policy.install_rswa_window_property(ReadOnlyModelConfig)  # idempotent
+    assert config.model_config.rswa_window == 512
+
     rswa_policy.apply_config_window(config, 256)
     assert config.model_config.rswa_window == 256
     assert config.model_config.hf_config.rswa_window == 256
