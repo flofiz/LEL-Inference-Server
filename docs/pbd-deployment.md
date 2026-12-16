@@ -1,7 +1,7 @@
 # Déploiement de la branche `pbd` — Qwen3.5-2B Distillé (`27B->2B`) 3K non-pruné (`10M + ASE + tables_v4`) BF16
 
 Cette branche déploie le checkpoint de production
-`/home/fizainef/Weights/Qwen3.5-2B-15122026-sft-html-rswa-w512-v3072-pbd-distill27b-10m-ase-tables-v5`
+`/home/fizainef/Weights/Qwen3.5-2B-15122026-sft-html-rswa2to1-w512-v3072-pbd-distill27b-10m-ase-tables-v5`
 (`4.24 GiB` BF16, **3K non-pruné**, entraînement complet `27B->2B` sur Gold/S3 nettoyés sans ANU/Latour + pages blanches Gold/synthétiques + `10M` normalisé/synthétique + `ASE` + `ASE_overlap_aug` + `tables_v4` avec dégradations scan/transparence/taches, texte vertical `10M` multi-blocs et folios marginaux, **PBD post**, RSWA `w=512`, `FLASH_ATTN` côté ViT,
 CUDA Graphs décodeur **`FULL_DECODE_ONLY`**, **`PBD_COALESCE_STEPS=6`** et **MTP3** avec `max_num_seqs = 160`, ou `K=1` à `max_num_seqs = 256`).
 Les endpoints et le client de démo restent identiques. `feat/rswa` garde son moteur et sa configuration AR.
@@ -30,7 +30,7 @@ Cette révision inclut nativement :
 
 Si `../vllm-pbd` contenait un ancien checkout patché localement (ex. anciens `--apply-mtp` / `--apply-vision-graph`), exécuter `git -C ../vllm-pbd restore .` avant `bash scripts/install_vllm_pbd.sh`.
 
-`scripts/download_weights.py` télécharge le dépôt privé `Paradoxis/Qwen3.5-2B-15122026-sft-html-rswa-w512-v3072-pbd-distill27b-10m-ase-tables-v5` vers `/home/fizainef/Weights/Qwen3.5-2B-15122026-sft-html-rswa-w512-v3072-pbd-distill27b-10m-ase-tables-v5` (configurable via `--dest` ou `HTR_MODEL_PATH`) et vérifie les manifestes requis (`pbd_config.json`, `rswa_training.json`, `box_head_state.pt`, `mtp_weights.safetensors`). Ce modèle est **non-pruné** (`vision_pruning.json` absent).
+`scripts/download_weights.py` télécharge le dépôt privé `Paradoxis/Qwen3.5-2B-15122026-sft-html-rswa2to1-w512-v3072-pbd-distill27b-10m-ase-tables-v5` vers `/home/fizainef/Weights/Qwen3.5-2B-15122026-sft-html-rswa2to1-w512-v3072-pbd-distill27b-10m-ase-tables-v5` (configurable via `--dest` ou `HTR_MODEL_PATH`) et vérifie les manifestes requis (`pbd_config.json`, `rswa_training.json`, `box_head_state.pt`, `mtp_weights.safetensors`). Ce modèle est **non-pruné** (`vision_pruning.json` absent).
 
 **Ne pas exécuter `uv sync` après l'installation du fork**, ni utiliser `uv run` sans `--no-sync` : la résolution du dépôt pointe vers la roue PyPI.
 
@@ -51,7 +51,7 @@ uv run --no-sync --with pytest pytest tests/test_server_config.py tests/test_rsw
 uv run --no-sync --with pytest pytest tests/test_rswa_kernel.py -v
 
 HTR_MTP_TOKENS=3 \
-HTR_RSWA_TEST_MODEL=/home/fizainef/Weights/Qwen3.5-2B-15122026-sft-html-rswa-w512-v3072-pbd-distill27b-10m-ase-tables-v5 \
+HTR_RSWA_TEST_MODEL=/home/fizainef/Weights/Qwen3.5-2B-15122026-sft-html-rswa2to1-w512-v3072-pbd-distill27b-10m-ase-tables-v5 \
 uv run --no-sync --with pytest pytest tests/test_rswa_checkpoint.py -v -s \
   --image-path ../FRAD021_B_012126_00013.jpg
 
