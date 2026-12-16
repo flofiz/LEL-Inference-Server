@@ -79,6 +79,14 @@ class VLLMPredictDeployment:
     async def transcribe_html_stream(self, request: Request) -> Response:
         return await self.engine.transcribe_html(request, stream=True)
 
+    @app.post("/transcribe/html/postcorrect")
+    async def transcribe_html_postcorrect(self, request: Request) -> Response:
+        return await self.engine.transcribe_html(request, postcorrect=True)
+
+    @app.post("/transcribe/html/postcorrect/stream")
+    async def transcribe_html_postcorrect_stream(self, request: Request) -> Response:
+        return await self.engine.transcribe_html(request, stream=True, postcorrect=True)
+
     @app.post("/benchmark/diagnostics", include_in_schema=False)
     async def benchmark_diagnostics(self, request: Request):
         return await self.engine.benchmark_snapshot(request)

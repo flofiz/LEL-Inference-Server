@@ -12,6 +12,9 @@ def _append_vary_origin(headers):
     headers.append((b"vary", b"Origin"))
 
 
+ALLOWED_PATHS = ("/transcribe/html/stream", "/transcribe/html/postcorrect/stream")
+
+
 class PortableDemoCors:
     """Pure ASGI CORS middleware for the portable HTML demo (no stream buffering)."""
 
@@ -22,7 +25,7 @@ class PortableDemoCors:
         if (
             scope["type"] != "http"
             or scope.get("method") != "POST"
-            or scope.get("path") != "/transcribe/html/stream"
+            or scope.get("path") not in ALLOWED_PATHS
         ):
             await self.app(scope, receive, send)
             return

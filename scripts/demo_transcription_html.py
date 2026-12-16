@@ -87,7 +87,7 @@ def transcribe(image, mime):
                     yield {"type": "complete", "html": render(report, image, mime),
                            "hasErrors": any(page["finishReason"] == "error" for page in pages)}
                     return
-                elif kind in ("delta", "done", "error"):
+                elif kind in ("delta", "replace", "done", "error"):
                     index = event["pageIndex"]
                     if type(index) is not int or not 0 <= index < len(pages):
                         raise ValueError("invalid page index")
@@ -98,6 +98,8 @@ def transcribe(image, mime):
                         if now - last_update[index] < 0.15:
                             continue
                         last_update[index] = now
+                    elif kind == "replace":
+                        raw[index] = event["html"]
                     else:
                         page["finishReason"] = event["finishReason"] if kind == "done" else "error"
                     page["html"] = preview_text(raw[index])

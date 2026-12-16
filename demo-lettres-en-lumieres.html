@@ -78,6 +78,10 @@
             <input id="single-page" type="checkbox">
             Page simple
         </label>
+        <label style="font-size:12px;display:inline-flex;align-items:center;gap:5px;cursor:pointer" title="Appliquer la post-correction géométrique et structurelle sur les tableaux après le streaming">
+            <input id="post-correct" type="checkbox">
+            Correction tableaux
+        </label>
         <a class="action" id="save" hidden>Télécharger l’aperçu</a>
         <a class="action" id="online" href="https://lel.cotedor.fr/demo" hidden>Ouvrir la démo en ligne</a>
     </div>
@@ -97,6 +101,7 @@
 </div>
 <script>const portableViewerShell = "\u003c!doctype html>\n\u003chtml lang=\"fr\">\u003chead>\u003cmeta charset=\"utf-8\">\u003cmeta name=\"viewport\" content=\"width=device-width\">\n\u003cmeta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'sha256-BUEzcw4RZ7cdbF0+V4PYcUwE3R58iMcdauYdxelQlNI='\">\n\u003ctitle>Aperçu de la transcription\u003c/title>\u003cstyle>\n* { box-sizing: border-box; }\nbody { margin: 0; height: 100dvh; display: flex; flex-direction: column;\n    color: #242e38; background: #f1ede5; font: 14px system-ui, sans-serif; }\n.bar, .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; }\n.bar { background: #fffaf2; padding: 6px 12px; border-bottom: 1px solid #d8ccb7; }\n.bar h1 { margin: 0; font-size: 14px; white-space: nowrap; }\n.bar label { display: inline-flex; align-items: center; gap: 5px; }\n#zoom { width: 85px; }\n#status { flex: 1 1 140px; min-width: 0; color: #516074; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\nmain { display: grid; grid-template-columns: minmax(0, 55fr) minmax(0, 45fr); flex: 1; min-height: 0; }\n.scan { background: #28323e; overflow: auto; min-height: 0; }\n.scan svg { display: block; height: auto; margin-inline: auto; }\n.box { fill: #28e0fc18; stroke: #05daf5; stroke-width: 1.1; cursor: pointer; }\n.box.page-0 { fill: #ffba4b20; stroke: #ffb346; }\n.box.tag-table { fill: #47be8c18; stroke: #2dcb96; }\n.box.tag-aside { fill: #ad7bff29; stroke: #b78cff; }\n.box.tag-signature { fill: #f57a7a22; stroke: #fa8a80; }\n.box.tag-page-number { fill: #c4ccd629; stroke: #d9e1eb; }\n.box.tag-heading { fill: #e9cc5a24; stroke: #e8c75d; }\n.box.active { fill: #ffed3990; stroke: #fff423; stroke-width: 3; }\n.hide-boxes .box { visibility: hidden; }\n.transcript { min-width: 0; overflow: auto; padding: 10px; }\n.fragment { background: #fffdf8; border: 1px solid #ded3be; border-radius: 8px; margin-bottom: 10px; padding: 12px; }\n.fragment > h2 { margin: 0 0 9px; font-size: 14px; font-weight: 600; color: #4d5660; }\n.fragment-body { overflow: auto; color: #27231d; font: 17px/1.5 Georgia, \"Times New Roman\", serif; }\n.fragment-body p { margin: .6em 0; }\n.fragment-body span + span::before { content: \" \"; }\n.fragment-body h1, .fragment-body h2, .fragment-body h3,\n.fragment-body h4, .fragment-body h5, .fragment-body h6 { margin: .7em 0 .3em; color: #423725; }\n.fragment-body aside { margin: .65em 0; padding: .4em .75em; border-left: 3px solid #8c63c6;\n    background: #f3ecfc; color: #533875; font-style: italic; }\n.fragment-body signature { display: block; margin: .65em 0; padding: .25em .6em;\n    border-top: 1px dashed #d7a6a0; color: #772f2a; text-align: right; font-style: italic; font-weight: 600; }\n.fragment-body page_number { display: inline-block; margin: .25em 0; padding: 1px 7px;\n    border: 1px solid #ded7c9; border-radius: 5px; color: #515b69; background: #f2eee6;\n    font: 12px/1.5 system-ui, sans-serif; font-variant-numeric: tabular-nums; }\n.fragment-body del { color: #75665c; text-decoration-thickness: 1.5px; }\ntable { border-collapse: collapse; width: max-content; min-width: 100%; margin: 8px 0; font-size: 15px; line-height: 1.4; }\ntd, th { border: 1px solid #d5c7ad; padding: 3px 5px; min-width: 12px; vertical-align: top; }\nthead, tfoot { background: #f0e7d5; }\n[data-segment] { cursor: pointer; }\n.transcript [data-segment].active { background: #ffea8a; outline: 1px solid #d18c0c; }\n@media (max-width: 720px) {\n    main { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 52fr) minmax(0, 48fr); }\n}\n@page { size: A4 portrait; margin: 12mm; }\n@media print {\n    body, main { display: block; height: auto; background: white; }\n    .bar, .scan { display: none; }\n    .transcript, .fragment-body { overflow: visible; padding: 0; }\n    .fragment { border: 0; padding: 0; margin: 0; background: white; }\n    .fragment + .fragment { break-before: page; }\n    .fragment > h2 { break-after: avoid; }\n    .fragment-body { font-size: 11pt; overflow-wrap: anywhere; }\n    .fragment-body table { width: 100%; min-width: 0; font-size: 8pt; }\n    .fragment-body thead { display: table-header-group; }\n    .fragment-body tfoot { display: table-row-group; }\n    .fragment-body tr { break-inside: avoid; }\n    .fragment-body th, .fragment-body td { min-width: 0; padding: 2px; }\n    .transcript [data-segment].active { background: transparent; outline: none; }\n}\n\u003c/style>\u003c/head>\n\u003cbody>\u003cheader class=\"bar\">\u003ch1>Image et transcription · \u003cspan id=\"segment-count\">@@total@@\u003c/span> segments\u003c/h1>\n\u003cdiv class=\"controls\">\n\u003clabel>\u003cinput id=\"overlay\" type=\"checkbox\" checked>Afficher les segments\u003c/label>\n\u003clabel title=\"100 % affiche l’image entière\">\u003cinput id=\"zoom\" type=\"range\" min=\"100\" max=\"350\" step=\"10\" value=\"100\" aria-label=\"Zoom\"> \u003coutput id=\"zoom-value\">100%\u003c/output>\u003c/label>\n\u003cbutton id=\"print\" type=\"button\">PDF A4\u003c/button>\n\u003c/div>\u003cspan id=\"status\">Cliquez sur un segment pour le retrouver.\u003c/span>\u003c/header>\n\u003cmain>\u003cdiv class=\"scan\">\u003csvg viewBox=\"0 0 @@width@@ @@height@@\" aria-label=\"Image originale et segments\">\n\u003cimage href=\"@@image@@\" width=\"@@width@@\" height=\"@@height@@\"/>\n@@boxes@@\u003c/svg>\u003c/div>\u003cdiv class=\"transcript\">@@fragments@@\u003c/div>\u003c/main>\n\u003cscript>\nconst overlay = document.querySelector(\"#overlay\");\nconst scan = document.querySelector(\".scan\");\nconst svg = scan.querySelector(\"svg\");\nconst zoom = document.querySelector(\"#zoom\");\nconst pairs = new Map();\nfunction indexSegments() {\n    pairs.clear();\n    for (const element of document.querySelectorAll(\"[data-segment]\")) {\n        const key = element.dataset.segment;\n        if (!pairs.has(key)) pairs.set(key, []);\n        pairs.get(key).push(element);\n    }\n}\nindexSegments();\nlet active = [];\nlet activeKey = null;\nfunction select(key) {\n    for (const element of active) element.classList.remove(\"active\");\n    activeKey = key;\n    active = pairs.get(key) || [];\n    for (const element of active) element.classList.add(\"active\");\n    const [fragment, index] = key.split(\"-\");\n    const text = active.find(element => element.closest(\".transcript\"))?.textContent.trim() || \"\";\n    document.querySelector(\"#status\").textContent =\n        `Fragment ${fragment} · segment ${index}${text ? \" · \" + text.slice(0, 100) : \"\"}`;\n}\ndocument.querySelector(\"main\").addEventListener(\"pointerover\", event => {\n    const target = event.target.closest(\"[data-segment]\");\n    if (target) select(target.dataset.segment);\n});\ndocument.querySelector(\"main\").addEventListener(\"click\", event => {\n    const target = event.target.closest(\"[data-segment]\");\n    if (!target) return;\n    select(target.dataset.segment);\n    for (const element of active)\n        if (element !== target) element.scrollIntoView({block: \"center\", inline: \"center\"});\n});\noverlay.addEventListener(\"change\", () => scan.classList.toggle(\"hide-boxes\", !overlay.checked));\ndocument.querySelector(\"#print\").addEventListener(\"click\", () => window.print());\nfunction fitImage() {\n    const {width, height} = scan.getBoundingClientRect();\n    const image = svg.viewBox.baseVal;\n    if (image.width && image.height) {\n        const fittedWidth = Math.min(width, height * image.width / image.height);\n        svg.style.width = fittedWidth * Number(zoom.value) / 100 + \"px\";\n    }\n    document.querySelector(\"#zoom-value\").textContent = zoom.value + \"%\";\n}\nzoom.addEventListener(\"input\", fitImage);\nnew ResizeObserver(fitImage).observe(scan);\nfitImage();\nwindow.addEventListener(\"message\", event => {\n    if (window.parent === window || event.source !== window.parent || event.data?.type !== \"page\") return;\n    const {pageIndex, fragment, boxes, segmentCount, finishReason} = event.data;\n    if (!Number.isInteger(pageIndex)) return;\n    const page = document.querySelector(`.fragment[data-page-index=\"${pageIndex}\"]`);\n    const group = scan.querySelector(`g[data-page-index=\"${pageIndex}\"]`);\n    if (!page || !group) return;\n    // Only sanitized markup from the local relay reaches these containers.\n    // The browser closes open table/paragraph tags provisionally.\n    const content = page.querySelector(\".fragment-body\");\n    const left = content.scrollLeft;\n    content.innerHTML = fragment;\n    content.scrollLeft = left;\n    group.innerHTML = boxes;\n    page.querySelector(\"h2\").textContent =\n        `Fragment ${pageIndex + 1} · ${segmentCount} segments (${finishReason || \"en cours\"})`;\n    document.querySelector(\"#segment-count\").textContent = scan.querySelectorAll(\".box\").length;\n    indexSegments();\n    if (activeKey && pairs.has(activeKey)) select(activeKey);\n});\n\u003c/script>\u003c/body>\u003c/html>\n";
 const publicStream = "https://lel.cotedor.fr/transcribe/html/stream";
+const publicPostcorrectStream = "https://lel.cotedor.fr/transcribe/html/postcorrect/stream";
 const allowedTags = new Set("p h1 h2 h3 h4 h5 h6 span table caption thead tbody tfoot tr th td aside signature page_number del br em strong i b sub sup".split(" "));
 const tagTypes = {aside: "aside", signature: "signature", page_number: "page-number", table: "table",
     h1: "heading", h2: "heading", h3: "heading", h4: "heading", h5: "heading", h6: "heading"};
@@ -105,9 +110,10 @@ async function openPortableTranscription(file, signal, options = {}) {
     const form = new FormData();
     form.append("image", file);
     if (options.singlePage) form.append("single_page", "1");
+    const targetUrl = options.postCorrect ? publicPostcorrectStream : publicStream;
     let response;
     try {
-        const endpoint = location.origin === new URL(publicStream).origin ? new URL(publicStream).pathname : publicStream;
+        const endpoint = location.origin === new URL(targetUrl).origin ? new URL(targetUrl).pathname : targetUrl;
         response = await fetch(endpoint, {method: "POST", body: form, credentials: "omit", signal});
     } catch (error) {
         if (signal?.aborted) throw error;
@@ -216,7 +222,7 @@ function portableEvents(file, display) {
         } else if (event.type === "complete") {
             if (!pages || pages.some(page => !page.finishReason)) throw new Error("Flux incomplet.");
             await display({type: "complete", html: viewer(), hasErrors: pages.some(p => p.finishReason === "error")});
-        } else if (["delta", "done", "error"].includes(event.type)) {
+        } else if (["delta", "replace", "done", "error"].includes(event.type)) {
             const i = event.pageIndex;
             if (!Number.isInteger(i) || !pages?.[i]) throw new Error("Fragment inconnu dans le flux.");
             const page = pages[i];
@@ -224,6 +230,8 @@ function portableEvents(file, display) {
                 page.raw += event.html;
                 if (performance.now() - page.lastUpdate < 150) return;
                 page.lastUpdate = performance.now();
+            } else if (event.type === "replace") {
+                page.raw = event.html;
             } else {
                 page.finishReason = event.type === "error" ? "error" : event.finishReason;
             }
@@ -245,6 +253,7 @@ function portableEvents(file, display) {
     const queueStats = document.querySelector("#queue-stats");
     const jpegQuality = document.querySelector("#jpeg-quality");
     const singlePageToggle = document.querySelector("#single-page");
+    const postCorrectToggle = document.querySelector("#post-correct");
     const save = document.querySelector("#save");
     if (location.protocol === "file:") document.querySelector("#online").hidden = false;
     const mimeByExtension = {jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp"};
@@ -760,7 +769,10 @@ function portableEvents(file, display) {
                 const singlePage = typeof job.singlePage === "boolean"
                     ? job.singlePage
                     : Boolean(singlePageToggle?.checked);
-                response = portable ? await openPortableTranscription(uploadFile, signal, {singlePage})
+                const postCorrect = typeof job.postCorrect === "boolean"
+                    ? job.postCorrect
+                    : Boolean(postCorrectToggle?.checked);
+                response = portable ? await openPortableTranscription(uploadFile, signal, {singlePage, postCorrect})
                     : await fetch(singlePage ? "/transcribe?single_page=1" : "/transcribe", {
                         method: "POST", body: uploadFile, signal,
                         headers: {"Content-Type": uploadFile.type || job.mime},

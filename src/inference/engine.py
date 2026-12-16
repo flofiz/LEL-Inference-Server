@@ -23,6 +23,7 @@ from processing.stream_metrics import ScoredLines, score_range, token_text_spans
 from processing.html_output import (
     HTML_CONTEXT_LENGTH, HTML_MAX_TOKENS, stream_html_fragments, unwrap_html_fragment,
 )
+from processing.table_postcorrect import postcorrect_html_fragment
 from processing.html_json import collect_html_as_json, stream_html_as_json
 from templates.tasks.HTML import HTML_PBD_PROMPT, HTML_PROMPT
 from templates.tasks.HTR import QWEN35_PBD_USER
@@ -590,7 +591,7 @@ class HTREngine:
         result = await collect_html_as_json(metadata, pages, crops, outputs, special_ids)
         return JSONResponse(result)
 
-    async def transcribe_html(self, request: Request, stream: bool = False) -> Response:
+    async def transcribe_html(self, request: Request, stream: bool = False, postcorrect: bool = False) -> Response:
         from vllm.sampling_params import RequestOutputKind, SamplingParams
         from vllm.utils import random_uuid
 
@@ -598,9 +599,18 @@ class HTREngine:
         if context < HTML_CONTEXT_LENGTH:
             raise HTTPException(503, f"HTML transcription requires a context of at least {HTML_CONTEXT_LENGTH} tokens")
 
+        query_post = getattr(request, "query_params", {}).get("postcorrect") if request is not None else None
+        use_postcorrect = postcorrect or self._is_truthy(query_post)
+
         contents, metadata, crops, read_s, prep_s = await self._read_and_prepare(
             request, self.html_prompt, qwen_version="qwen35",
         )
+        crop_images = [
+            inputs["multi_modal_data"]["image"][0]
+            if isinstance(inputs, dict) and isinstance(inputs.get("multi_modal_data"), dict) and inputs["multi_modal_data"].get("image")
+            else None
+            for inputs, _, _ in crops
+        ]
         render_start = time.perf_counter()
         rendered_inputs = await self._render_inputs_for_engine([inputs for inputs, _, _ in crops])
         render_s = time.perf_counter() - render_start
@@ -633,6 +643,8 @@ class HTREngine:
                     outputs,
                     diagnostics=self.benchmark_requested(request),
                     include_timing=getattr(request, "query_params", {}).get("timing") == "1",
+                    postcorrect=use_postcorrect,
+                    crop_images=crop_images,
                 ),
                 media_type="application/x-ndjson",
                 headers={
@@ -643,22 +655,29 @@ class HTREngine:
                 },
             )
 
-        async def generate_fragment(iterator, page):
+        async def generate_fragment(iterator, page, crop_img):
             output = None
             async with aclosing(iterator):
                 async for result in iterator:
                     output, = result.outputs
             if output is None:
                 raise RuntimeError("vLLM returned no HTML completion")
+            text = output.text
+            extra = {}
+            if use_postcorrect and "<table" in text:
+                text, stats = await asyncio.to_thread(postcorrect_html_fragment, text, crop_image=crop_img)
+                if stats.get("changed"):
+                    extra["postCorrection"] = stats
             return {
-                "html": unwrap_html_fragment(output.text),
+                "html": unwrap_html_fragment(text),
                 **page,
                 "finishReason": output.finish_reason,
+                **extra,
             }
 
         async with asyncio.TaskGroup() as group:
-            tasks = [group.create_task(generate_fragment(iterator, page))
-                     for iterator, page in zip(outputs, pages, strict=True)]
+            tasks = [group.create_task(generate_fragment(iterator, page, crop_img))
+                     for iterator, page, crop_img in zip(outputs, pages, crop_images, strict=True)]
         return JSONResponse({**metadata, "pages": [task.result() for task in tasks]})
 
     #TODO: retranscribe endpoint
