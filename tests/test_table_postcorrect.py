@@ -374,3 +374,86 @@ def test_demo_relay_handles_replace_event(monkeypatch):
     assert len(replaced) >= 1
     assert "Après" in out[-1]["html"]
     assert "Avant" not in out[-1]["html"]
+
+
+def test_merges_multiline_thead_continuation_rows_and_excess_fragments():
+    from processing.table_postcorrect import _check_section_grid, _parse_dom, postcorrect_html_fragment
+
+    # Multi-line wrapped header spilled into an extra continuation <tr> + split extra <th>s
+    html = (
+        "<table><thead>"
+        "<tr>"
+        '<th colspan="2"><span coord="40,50,150,70,0">DÉSIGNATION</span></th>'
+        '<th rowspan="3"><span coord="180,50,260,80,0">NOMS</span></th>'
+        '<th rowspan="3"><span coord="290,50,370,80,0">PRÉNOMS</span></th>'
+        "</tr>"
+        "<tr>"
+        '<th rowspan="2"><span coord="45,85,90,95,0">des</span></th>'
+        '<th rowspan="2"><span coord="45,96,90,106,0">quartiers</span></th>'
+        '<th rowspan="2"><span coord="105,85,150,95,0">des</span></th>'
+        '<th rowspan="2"><span coord="105,96,150,106,0">rues</span></th>'
+        "</tr>"
+        "<tr>"
+        '<th><span coord="45,108,90,118,0">ou hameaux</span></th>'
+        '<th><span coord="105,108,150,118,0">dans les villes</span></th>'
+        "</tr>"
+        "<tr>"
+        '<th><span coord="55,125,75,135,0">1</span></th>'
+        '<th><span coord="115,125,135,135,0">2</span></th>'
+        '<th><span coord="210,125,230,135,0">3</span></th>'
+        '<th><span coord="320,125,340,135,0">4</span></th>'
+        "</tr>"
+        "</thead><tbody>"
+        '<tr><td><span coord="45,200,90,220,0">Minot</span></td>'
+        '<td><span coord="105,200,150,220,0">Rue Basse</span></td>'
+        '<td><span coord="180,200,260,220,0">Dupont</span></td>'
+        '<td><span coord="290,200,370,220,0">Jean</span></td></tr>'
+        "</tbody></table>"
+    )
+    corrected, stats = postcorrect_html_fragment(html)
+    assert stats["changed"] is True
+    dom = _parse_dom(corrected)
+    th = dom.find("thead")
+    ok, w, _ = _check_section_grid(th)
+    assert ok is True and w == 4
+    th_text = " ".join(c.get_text(" ", strip=True) for c in th.find_all("th"))
+    assert "des quartiers ou hameaux" in th_text
+    assert "des rues dans les villes" in th_text
+
+
+def test_trims_colliding_long_rowspan_using_expanded_tbody_width():
+    from processing.table_postcorrect import _check_section_grid, _parse_dom, postcorrect_html_fragment
+
+    # Row 0 opens rowspan=10 on col 0 & col 1 (full height=6), but Row 3 starts a new village in col 0/1!
+    rows = [
+        '<tr><td rowspan="10"><span coord="40,180,95,200,0">Minot</span></td>'
+        '<td rowspan="10"><span coord="110,180,175,200,0">Chazy</span></td>'
+        '<td><span coord="200,180,270,200,0">Dupont</span></td>'
+        '<td><span coord="300,180,370,200,0">Jean</span></td></tr>',
+        '<tr><td><span coord="200,210,270,230,0">Dupont</span></td><td><span coord="300,210,370,230,0">Paul</span></td></tr>',
+        '<tr><td><span coord="200,240,270,260,0">Dupont</span></td><td><span coord="300,240,370,260,0">Luc</span></td></tr>',
+        # Row 3 collides with over-predicted rowspan=10 from row 0
+        '<tr><td><span coord="40,270,95,290,0">Chermes</span></td>'
+        '<td><span coord="110,270,175,290,0">Ferme</span></td>'
+        '<td><span coord="200,270,270,290,0">Martin</span></td>'
+        '<td><span coord="300,270,370,290,0">Anne</span></td></tr>',
+        '<tr><td><span coord="40,300,95,320,0">Chermes</span></td><td><span coord="110,300,175,320,0">Ferme</span></td>'
+        '<td><span coord="200,300,270,320,0">Martin</span></td><td><span coord="300,300,370,320,0">Rose</span></td></tr>',
+    ]
+    html = (
+        "<table><thead><tr>"
+        '<th><span coord="40,80,95,100,0">Lieu</span></th>'
+        '<th><span coord="110,80,175,100,0">Rue</span></th>'
+        '<th><span coord="200,80,270,100,0">Nom</span></th>'
+        '<th><span coord="300,80,370,100,0">Prénom</span></th>'
+        f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+    )
+    corrected, stats = postcorrect_html_fragment(html)
+    assert stats["changed"] is True
+    dom = _parse_dom(corrected)
+    tb = dom.find("tbody")
+    ok, w, _ = _check_section_grid(tb)
+    assert ok is True and w == 4
+    first_cells = tb.find("tr").find_all("td")
+    assert first_cells[0].get("rowspan") == "3"
+    assert first_cells[1].get("rowspan") == "3"

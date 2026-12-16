@@ -581,13 +581,18 @@ def _infer_target_width_and_bounds(
 
     tb_trs = tbody.find_all("tr", recursive=False)
     tb_widths: List[int] = []
-    for tr in tb_trs:
+    tb_eff_widths: List[int] = []
+    _, tb_grid = _expand_section_grid(tbody)
+    for tr, rm in zip(tb_trs, tb_grid):
         cells = tr.find_all(["td", "th"], recursive=False)
         if len(cells) == 1 and int(cells[0].get("colspan", 1)) > 2:
             continue
         w = sum(max(1, int(c.get("colspan", 1))) for c in cells)
         if w >= 2:
             tb_widths.append(w)
+        eff_w = (max(rm.keys()) + 1) if rm else 0
+        if eff_w >= 2:
+            tb_eff_widths.append(eff_w)
 
     th_last_cells: List[_Node] = []
     th_w = 0
@@ -598,35 +603,56 @@ def _infer_target_width_and_bounds(
             th_last_cells = th_trs[-1].find_all(["td", "th"], recursive=False)
         if th_ok and th_grid_w >= 2:
             th_w = th_grid_w
-        elif th_last_cells:
-            th_w = sum(max(1, int(c.get("colspan", 1))) for c in th_last_cells)
+        else:
+            # Estimate header width from the numbering row or widest expanded row when grid has shifts
+            _, th_grid = _expand_section_grid(thead)
+            th_eff = [max(rm.keys()) + 1 for rm in th_grid if rm]
+            for tr in reversed(th_trs):
+                cs = tr.find_all(["td", "th"], recursive=False)
+                if len(cs) >= 4 and all(re.match(r"^\d+\.?$", c.get_text(strip=True)) for c in cs):
+                    th_w = len(cs)
+                    break
+            if th_w < 2 and th_last_cells:
+                th_w = sum(max(1, int(c.get("colspan", 1))) for c in th_last_cells)
+            if th_w < 2 and th_eff:
+                th_w = max(set(th_eff), key=th_eff.count)
 
-    mode_tb_w = max(set(tb_widths), key=tb_widths.count) if tb_widths else 0
-    if mode_tb_w >= 2 and len(set(tb_widths)) == 1 and th_w in (0, mode_tb_w):
+    max_plausible_w = max([th_w] + tb_widths + [24])
+    if len(rulings) >= 4:
+        max_plausible_w = max(max_plausible_w, len(rulings))
+    # Only count expanded tbody widths that are not inflated by overlapping rowspan collisions
+    plausible_eff = [ew for ew, rw in zip(tb_eff_widths, tb_widths) if ew <= max(rw + 6, th_w + 2, max_plausible_w)]
+    eff_pool = plausible_eff or tb_widths
+    mode_tb_w = max(set(eff_pool), key=eff_pool.count) if eff_pool else 0
+    if th_w >= 4 and len(rulings) >= 4:
+        body_xs = []
+        for tr in tb_trs[:20]:
+            for c in tr.find_all(["td", "th"], recursive=False):
+                cc = _cell_coord(c)
+                if cc is not None:
+                    cx, _ = _deskew_xy(0.5 * (cc[0] + cc[2]), 0.5 * (cc[1] + cc[3]), angle_deg)
+                    body_xs.append(cx)
+        if body_xs:
+            min_bx, max_bx = min(body_xs) - 25.0, max(body_xs) + 25.0
+            in_rul = [r for r in rulings if min_bx <= r[0] <= max_bx]
+            if len(in_rul) >= 4:
+                n_img_cols = len(in_rul) - 1
+                if th_w == n_img_cols and (len(set(eff_pool)) > 1 or abs(n_img_cols - mode_tb_w) <= 3):
+                    cols = [(in_rul[i][0], in_rul[i + 1][0], 0.5 * (in_rul[i][1] + in_rul[i + 1][1])) for i in range(n_img_cols)]
+                    return n_img_cols, cols
+
+    if mode_tb_w >= 2 and len(set(eff_pool)) == 1 and th_w in (0, mode_tb_w):
         W = mode_tb_w
     else:
-        if len(rulings) >= 4:
-            body_xs = []
-            for tr in tb_trs[:20]:
-                for c in tr.find_all(["td", "th"], recursive=False):
-                    cc = _cell_coord(c)
-                    if cc is not None:
-                        cx, _ = _deskew_xy(0.5 * (cc[0] + cc[2]), 0.5 * (cc[1] + cc[3]), angle_deg)
-                        body_xs.append(cx)
-            if body_xs:
-                min_bx, max_bx = min(body_xs) - 25.0, max(body_xs) + 25.0
-                in_rul = [r for r in rulings if min_bx <= r[0] <= max_bx]
-                if len(in_rul) >= 4:
-                    n_img_cols = len(in_rul) - 1
-                    if th_w == n_img_cols and (len(set(tb_widths)) > 1 or abs(n_img_cols - mode_tb_w) <= 3):
-                        cols = [(in_rul[i][0], in_rul[i + 1][0], 0.5 * (in_rul[i][1] + in_rul[i + 1][1])) for i in range(n_img_cols)]
-                        return n_img_cols, cols
-        W = th_w if (th_w >= 2 and (len(set(tb_widths)) > 1 or abs(th_w - mode_tb_w) <= 3)) else mode_tb_w
+        if th_w >= 2 and (len(set(eff_pool)) > 1 or abs(th_w - mode_tb_w) <= 3):
+            W = th_w
+        else:
+            W = mode_tb_w
         if W < 2:
             return None, None
 
     centers: List[List[float]] = [[] for _ in range(W)]
-    if th_w == W and len(th_last_cells) == W and all(int(c.get("colspan", 1)) == 1 for c in th_last_cells):
+    if len(th_last_cells) == W and all(int(c.get("colspan", 1)) == 1 for c in th_last_cells):
         for k, c in enumerate(th_last_cells):
             cc = _cell_coord(c)
             if cc is not None:
@@ -642,6 +668,19 @@ def _infer_target_width_and_bounds(
             if cc is not None:
                 cx, _ = _deskew_xy(0.5 * (cc[0] + cc[2]), 0.5 * (cc[1] + cc[3]), angle_deg)
                 centers[k].append(cx)
+
+    # Backfill missing column centers from expanded tbody rows of exact logical width W
+    if any(not xs for xs in centers):
+        for rm in tb_grid:
+            eff_w = (max(rm.keys()) + 1) if rm else 0
+            if eff_w != W:
+                continue
+            for k in range(W):
+                if k in rm and int(rm[k].get("colspan", 1)) == 1:
+                    cc = _cell_coord(rm[k])
+                    if cc is not None:
+                        cx, _ = _deskew_xy(0.5 * (cc[0] + cc[2]), 0.5 * (cc[1] + cc[3]), angle_deg)
+                        centers[k].append(cx)
 
     col_med_filled: List[Optional[float]] = [float(np.median(xs)) if xs else None for xs in centers]
     if any(m is None for m in col_med_filled):
@@ -705,6 +744,7 @@ def _reproject_row_to_width(
     active_rs: Dict[int, int],
     *,
     is_tfoot: bool = False,
+    is_thead: bool = False,
 ) -> Tuple[bool, Dict[int, int]]:
     cells = tr.find_all(["td", "th"], recursive=False)
     free_cols = [c for c in range(W) if c not in active_rs]
@@ -769,7 +809,10 @@ def _reproject_row_to_width(
                     can_project = False
                     break
                 cx, cy = _deskew_xy(0.5 * (cc[0] + cc[2]), 0.5 * (cc[1] + cc[3]), angle_deg)
-                targets.append((_col_at_xy(cx, cy, bounds), c))
+                k_raw = _col_at_xy(cx, cy, bounds)
+                if is_thead and free_cols and k_raw not in free_cols:
+                    k_raw = min(free_cols, key=lambda fc: abs(fc - k_raw))
+                targets.append((k_raw, c))
 
             if can_project and targets:
                 merged_targets: List[Tuple[int, _Node]] = []
@@ -778,25 +821,29 @@ def _reproject_row_to_width(
                     if (
                         merged_targets
                         and merged_targets[-1][0] == k_want
-                        and int(c.get("rowspan", 1)) == 1
-                        and int(merged_targets[-1][1].get("rowspan", 1)) == 1
+                        and (is_thead or (int(c.get("rowspan", 1)) == 1 and int(merged_targets[-1][1].get("rowspan", 1)) == 1))
                         and c.get_text(strip=True) not in _CHECK_MARKS
                         and merged_targets[-1][1].get_text(strip=True) not in _CHECK_MARKS
                     ):
                         prev_cc = _cell_coord(merged_targets[-1][1])
                         cur_cc = _cell_coord(c)
-                        vert_stacked = (
-                            prev_cc is not None
-                            and cur_cc is not None
-                            and abs(0.5 * (prev_cc[0] + prev_cc[2]) - 0.5 * (cur_cc[0] + cur_cc[2])) <= 12.0
-                            and 0.5 * (cur_cc[1] + cur_cc[3]) > 0.5 * (prev_cc[1] + prev_cc[3]) + 2.0
-                        )
-                        if vert_stacked and (
-                            len(targets) > len(free_cols)
-                            or raw_w > len(free_cols)
-                            or (idx_t + 1 < len(targets) and targets[idx_t + 1][0] <= k_want + 1)
-                        ):
-                            should_merge = True
+                        if is_thead:
+                            same_col_excess = len(targets) > len(free_cols) or raw_w > len(free_cols)
+                            if same_col_excess:
+                                should_merge = True
+                        else:
+                            vert_stacked = (
+                                prev_cc is not None
+                                and cur_cc is not None
+                                and abs(0.5 * (prev_cc[0] + prev_cc[2]) - 0.5 * (cur_cc[0] + cur_cc[2])) <= 12.0
+                                and 0.5 * (cur_cc[1] + cur_cc[3]) > 0.5 * (prev_cc[1] + prev_cc[3]) + 2.0
+                            )
+                            if vert_stacked and (
+                                len(targets) > len(free_cols)
+                                or raw_w > len(free_cols)
+                                or (idx_t + 1 < len(targets) and targets[idx_t + 1][0] <= k_want + 1)
+                            ):
+                                should_merge = True
                     if should_merge:
                         dst = merged_targets[-1][1]
                         for ch in list(c.children):
@@ -805,6 +852,26 @@ def _reproject_row_to_width(
                         c.decompose()
                     else:
                         merged_targets.append((k_want, c))
+                if is_thead and len(merged_targets) > len(free_cols) and len(free_cols) >= 1:
+                    while len(merged_targets) > len(free_cols) and len(merged_targets) >= 2:
+                        best_m = None
+                        best_dx = float("inf")
+                        for mi in range(len(merged_targets) - 1):
+                            c1, c2 = _cell_coord(merged_targets[mi][1]), _cell_coord(merged_targets[mi + 1][1])
+                            if c1 is None or c2 is None:
+                                continue
+                            dx = abs(0.5 * (c2[0] + c2[2]) - 0.5 * (c1[0] + c1[2]))
+                            if dx < best_dx:
+                                best_dx = dx
+                                best_m = mi
+                        if best_m is None:
+                            break
+                        k_keep, dst = merged_targets[best_m]
+                        _, src = merged_targets.pop(best_m + 1)
+                        for ch in list(src.children):
+                            dst.append(" ")
+                            dst.append(ch)
+                        src.decompose()
                 targets = merged_targets
 
                 slot_map: Dict[int, _Node] = {}
@@ -881,6 +948,114 @@ def _reproject_row_to_width(
     return raw_w != len(free_cols), next_rs
 
 
+def _is_canonical_thead_level(tr: _Node) -> bool:
+    cells = tr.find_all(["th", "td"], recursive=False)
+    if not cells:
+        return False
+    texts = [_strip_accents(c.get_text(" ", strip=True).lower()) for c in cells]
+    if len(cells) >= 4 and all(re.match(r"^\d+\.?$", t) for t in texts if t) and sum(1 for t in texts if t) >= 4:
+        return True
+    joined = " ".join(texts)
+    if any(k in joined for k in ("sexe masculin", "sexe feminin", "garcon", "hommes marie", "femmes mariee")):
+        return True
+    return False
+
+
+def _merge_multiline_thead_overflow_rows(thead: _Node, W: int, angle_deg: float) -> bool:
+    """Merge vertically split multi-line header continuation rows upward into parent <th> cells."""
+    changed = False
+    while True:
+        trs = thead.find_all("tr", recursive=False)
+        if len(trs) < 3 or _check_section_grid(thead)[0]:
+            break
+        merged_any = False
+        active_rs: Dict[int, _Node] = {}
+        rem_rs: Dict[int, int] = {}
+        for ri, tr in enumerate(trs):
+            free_cols = [col for col in range(W) if col not in rem_rs]
+            cells = tr.find_all(["th", "td"], recursive=False)
+            non_empty = [c for c in cells if c.get_text(" ", strip=True)]
+            if (
+                ri >= 1
+                and (ri < len(trs) - 1 or len(free_cols) == 0)
+                and non_empty
+                and not _is_canonical_thead_level(tr)
+                and len(non_empty) > len(free_cols)
+                and all(int(c.get("colspan", 1)) == 1 and int(c.get("rowspan", 1)) == 1 for c in cells)
+            ):
+                # Candidate parent cells from previous row / active rowspan cells whose X covers these fragments
+                parents: List[Tuple[float, float, float, float, _Node]] = []
+                seen_p: set[int] = set()
+                for c_prev in trs[ri - 1].find_all(["th", "td"], recursive=False) + list(active_rs.values()):
+                    if id(c_prev) in seen_p or int(c_prev.get("colspan", 1)) > 1:
+                        continue
+                    seen_p.add(id(c_prev))
+                    cc = _cell_coord(c_prev)
+                    if cc is not None:
+                        x0, _ = _deskew_xy(cc[0], cc[1], angle_deg)
+                        x1, _ = _deskew_xy(cc[2], cc[3], angle_deg)
+                        if x1 < x0:
+                            x0, x1 = x1, x0
+                        parents.append((0.5 * (x0 + x1), x0, x1, 0.5 * (cc[1] + cc[3]), c_prev))
+
+                matches: List[Tuple[_Node, _Node]] = []
+                ok_match = bool(parents)
+                for c in non_empty:
+                    cc = _cell_coord(c)
+                    if cc is None:
+                        ok_match = False
+                        break
+                    cx, _ = _deskew_xy(0.5 * (cc[0] + cc[2]), 0.5 * (cc[1] + cc[3]), angle_deg)
+                    min_dx = min(abs(p[0] - cx) for p in parents)
+                    # Break equal/near-equal X ties toward the lowest parent line so reading order stays top-to-bottom
+                    best_p = min(
+                        [p for p in parents if abs(p[0] - cx) <= min_dx + 6.0],
+                        key=lambda p: (-p[3], abs(p[0] - cx)),
+                    )
+                    tol = max(28.0, 0.75 * (best_p[2] - best_p[1]))
+                    if abs(best_p[0] - cx) > tol:
+                        ok_match = False
+                        break
+                    matches.append((c, best_p[4]))
+
+                if ok_match and matches:
+                    for c_src, c_dst in matches:
+                        if c_dst.children:
+                            c_dst.append(" ")
+                        for ch in list(c_src.children):
+                            c_dst.append(ch)
+                    for pj in range(ri):
+                        for pc in trs[pj].find_all(["th", "td"], recursive=False):
+                            prs = max(1, int(pc.get("rowspan", 1)))
+                            if pj + prs > ri:
+                                if prs - 1 <= 1:
+                                    pc.attrs.pop("rowspan", None)
+                                else:
+                                    pc.attrs["rowspan"] = str(prs - 1)
+                    tr.decompose()
+                    changed = True
+                    merged_any = True
+                    break
+
+            next_rem = {col: r - 1 for col, r in rem_rs.items() if r > 1}
+            next_act = {col: node for col, node in active_rs.items() if col in next_rem}
+            pos = 0
+            for c in cells:
+                cs = max(1, int(c.get("colspan", 1)))
+                rs = max(1, int(c.get("rowspan", 1)))
+                for off in range(cs):
+                    if pos + off < len(free_cols) and rs > 1:
+                        col_id = free_cols[pos + off]
+                        next_rem[col_id] = rs - 1
+                        next_act[col_id] = c
+                pos += cs
+            rem_rs = next_rem
+            active_rs = next_act
+        if not merged_any:
+            break
+    return changed
+
+
 def _repair_thead_structure(thead: _Node, W: int, bounds: Optional[List[Tuple[float, float, float]]], angle_deg: float) -> bool:
     changed = False
     trs = thead.find_all("tr", recursive=False)
@@ -904,6 +1079,10 @@ def _repair_thead_structure(thead: _Node, W: int, bounds: Optional[List[Tuple[fl
                     sc.attrs.pop("rowspan", None)
                     trs[1].append(sc)
                 changed = True
+
+    if _merge_multiline_thead_overflow_rows(thead, W, angle_deg):
+        changed = True
+        trs = thead.find_all("tr", recursive=False)
 
     ok, w_now, _ = _check_section_grid(thead)
     if not ok or w_now != W:
@@ -956,7 +1135,7 @@ def _repair_thead_structure(thead: _Node, W: int, bounds: Optional[List[Tuple[fl
             cells = tr.find_all(["th", "td"], recursive=False)
             cur_w = sum(max(1, int(c.get("colspan", 1))) for c in cells)
             if cur_w > len(free_cols) and bounds is not None and free_cols and all(int(c.get("colspan", 1)) == 1 for c in cells):
-                c_row, active_rs = _reproject_row_to_width(tr, W, bounds, angle_deg, active_rs)
+                c_row, active_rs = _reproject_row_to_width(tr, W, bounds, angle_deg, active_rs, is_thead=True)
                 changed = changed or c_row
                 continue
             if cur_w > len(free_cols):
@@ -982,12 +1161,13 @@ def _repair_thead_structure(thead: _Node, W: int, bounds: Optional[List[Tuple[fl
                             changed = True
             elif cur_w < len(free_cols):
                 if ri == len(trs) - 1 and bounds is not None:
-                    c_row, active_rs = _reproject_row_to_width(tr, W, bounds, angle_deg, active_rs)
+                    c_row, active_rs = _reproject_row_to_width(tr, W, bounds, angle_deg, active_rs, is_thead=True)
                     changed = changed or c_row
                     continue
-                for _ in range(len(free_cols) - cur_w):
-                    tr.append(_Node("th"))
-                    changed = True
+                if len(free_cols) - cur_w <= 6:
+                    for _ in range(len(free_cols) - cur_w):
+                        tr.append(_Node("th"))
+                        changed = True
 
             next_rs = {c: rem - 1 for c, rem in active_rs.items() if rem > 1}
             pos = 0
