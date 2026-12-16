@@ -1,6 +1,7 @@
 """Attest actual vLLM allocations and forbid unmasked decoding after startup."""
 
 from functools import wraps
+import re
 
 import torch
 from vllm.logger import init_logger
@@ -12,8 +13,8 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 )
 from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import RSWAManager
-from vllm.v1.kv_cache_interface import MambaSpec, RSWASpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, RSWAManager
+from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, RSWASpec
 
 from inference.rswa_policy import (
     PBD_TARGET, architectures, assert_config, assert_vision_config, install_rswa_window_property,
@@ -41,6 +42,16 @@ def _observe_first_eviction(manager):
     manager._remove_blocks_in_range = observe
 
 
+def _full_layer_indices(vllm_config):
+    raw = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "rswa_full_layers", None)
+    return {int(i) for i in raw} if raw else set()
+
+
+def _layer_index(layer_name):
+    match = re.search(r"\.layers\.(\d+)\.", str(layer_name or ""))
+    return int(match.group(1)) if match else None
+
+
 class RSWAScheduler(Scheduler):
     def __init__(self, vllm_config, *args, **kwargs):
         window = vllm_config.model_config.rswa_window
@@ -49,15 +60,19 @@ class RSWAScheduler(Scheduler):
         super().__init__(vllm_config, *args, **kwargs)
         if is_pbd and not (self.pbd_enabled and self.pbd_box_position == "post" and self.pbd_force_close_tag):
             raise RuntimeError("Scheduler did not enable native PBD post")
+        full_set = _full_layer_indices(vllm_config)
         managers = self.kv_cache_manager.coordinator.single_type_managers
         rswa = [m for m in managers if isinstance(m, RSWAManager)]
         gdn = [m for m in managers if isinstance(m.kv_cache_spec, MambaSpec)]
-        if (not rswa or not gdn or len(rswa) + len(gdn) != len(managers)
+        full = [m for m in managers if type(m) is FullAttentionManager and type(m.kv_cache_spec) is FullAttentionSpec]
+        expected_full_groups = len(full) > 0 if full_set else len(full) == 0
+        if (not rswa or not gdn or not expected_full_groups
+                or len(rswa) + len(gdn) + len(full) != len(managers)
                 or any(m.rswa_window != window for m in rswa)):
             raise RuntimeError("RSWA scheduler did not allocate the expected RSWA/GDN groups")
         _observe_first_eviction(rswa[0])
-        logger.info("RSWA scheduler ready: window=%d attention_groups=%d gdn_groups=%d",
-                    window, len(rswa), len(gdn))
+        logger.info("RSWA scheduler ready: window=%d attention_groups=%d full_groups=%d gdn_groups=%d",
+                    window, len(rswa), len(full), len(gdn))
 
 
 def _guard_forward(forward, window, role=None, *, is_pbd=False):
@@ -136,6 +151,8 @@ class RSWAWorkerExtension:
             _observe_first_vision_replay(manager)
 
         checked = {}
+        full_set = _full_layer_indices(config)
+        verified_full = set()
         models = [("target", target.language_model)]
         if mtp_tokens:
             models.append(("draft", draft))
@@ -143,14 +160,28 @@ class RSWAWorkerExtension:
             layers = [m for m in model.modules() if isinstance(m, Attention)]
             if not layers or (role == "draft" and len(layers) != 1):
                 raise RuntimeError(f"Unexpected RSWA attention layer count in {role}")
+            rswa_layers = []
             for layer in layers:
                 spec = layer.get_kv_cache_spec(config)
+                idx = _layer_index(getattr(layer, "layer_name", "")) if role == "target" else None
+                if role == "target" and idx is not None and idx in full_set:
+                    if (type(layer) is not Attention or type(spec) is not FullAttentionSpec
+                            or not isinstance(layer.impl, TritonAttentionImpl)
+                            or layer.kv_cache.numel() == 0 or layer.kv_cache.dtype != torch.bfloat16):
+                        raise RuntimeError(f"Hybrid RSWA full layer {idx} is not backed by BF16 Triton FullAttention cache")
+                    verified_full.add(idx)
+                    continue
                 if (not isinstance(layer, RSWAAttention)
                         or not isinstance(spec, RSWASpec) or spec.rswa_window != window
                         or not isinstance(layer.impl, TritonAttentionImpl)
                         or layer.kv_cache.numel() == 0 or layer.kv_cache.dtype != torch.bfloat16):
                     raise RuntimeError(f"RSWA {role} attention is not backed by a BF16 Triton RSWA cache")
-            checked[role] = layers
+                rswa_layers.append(layer)
+            if not rswa_layers:
+                raise RuntimeError(f"Expected at least one RSWA layer in {role}")
+            checked[role] = rswa_layers
+        if verified_full != full_set:
+            raise RuntimeError(f"Hybrid RSWA full layers mismatch: verified={sorted(verified_full)} expected={sorted(full_set)}")
 
         gdn = [m for m in target.language_model.modules()
                if isinstance(m, QwenGatedDeltaNetAttention)]
@@ -169,6 +200,7 @@ class RSWAWorkerExtension:
                     layer.impl.forward, window, role if index == 0 else None, is_pbd=is_pbd,
                 )
         return {"rank": self.rank, "window": window, "target": len(checked["target"]),
+                "target_full": len(verified_full), "full_layers": sorted(verified_full),
                 "draft": len(checked.get("draft", ())), "gdn": len(gdn), "runtime_enforced": True,
                 "mtp_tokens": mtp_tokens,
                  "pbd": is_pbd,

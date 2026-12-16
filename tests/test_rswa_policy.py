@@ -490,3 +490,35 @@ def test_stream_multiple_results_cancels_tasks_on_early_close(rswa_policy):
 
     asyncio.run(run())
     assert sorted(closed) == ["left", "right"]
+
+
+def test_hybrid_rswa_full_layers_manifest_and_fail_closed(rswa_policy, export):
+    directory, config, manifest = export
+    manifest["rswa_full_layers"] = [11, 23]
+    config["rswa_training"]["rswa_full_layers"] = [11, 23]
+    config["text_config"]["rswa_training"]["rswa_full_layers"] = [11, 23]
+    write_export(*export)
+    pbd = {
+        "pbd_enabled": True, "head_type": "parallel_pbd", "pbd_num_slots": 5,
+        "pbd_box_position": "post", "rswa_window": 512, "rswa_full_layers": [11, 23],
+    }
+    (directory / "pbd_config.json").write_text(json.dumps(pbd), encoding="utf-8")
+    (directory / "box_head_state.pt").touch()
+
+    policy = rswa_policy.discover(directory)
+    assert policy.full_layers == (11, 23)
+
+    # Extra unknown field must still be rejected.
+    bad_manifest = {**manifest, "unknown_field": 1}
+    bad_cfg = json.loads(json.dumps(config))
+    bad_cfg["rswa_training"]["unknown_field"] = 1
+    bad_cfg["text_config"]["rswa_training"]["unknown_field"] = 1
+    write_export(directory, bad_cfg, bad_manifest)
+    with pytest.raises(ValueError, match="Unknown RSWA manifest fields"):
+        rswa_policy.discover(directory)
+
+    # Mismatched pbd_config rswa_full_layers must be rejected.
+    write_export(*export)
+    (directory / "pbd_config.json").write_text(json.dumps({**pbd, "rswa_full_layers": [11]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="rswa_full_layers differ"):
+        rswa_policy.discover(directory)

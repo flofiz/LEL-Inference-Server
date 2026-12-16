@@ -25,6 +25,7 @@ class Policy:
     window: int
     metadata: dict
     box_position: str | None = None
+    full_layers: tuple[int, ...] = ()
 
     @property
     def is_pbd(self):
@@ -125,8 +126,22 @@ def discover(model):
         raise ValueError("RSWA window must be a positive integer")
     if metadata.get("backend_train") not in ("flex", "sdpa_dense"):
         raise ValueError("Unknown RSWA training backend")
-    if metadata.keys() != REQUIRED_METADATA.keys() | {"rswa_window", "backend_train"}:
+    required_keys = REQUIRED_METADATA.keys() | {"rswa_window", "backend_train"}
+    allowed_keys = required_keys | {"rswa_full_layers"}
+    if not (required_keys <= metadata.keys() <= allowed_keys):
         raise ValueError("Unknown RSWA manifest fields")
+    raw_full = metadata.get("rswa_full_layers")
+    if raw_full is not None:
+        if (
+            not isinstance(raw_full, list)
+            or not raw_full
+            or any(type(x) is not int or x < 0 for x in raw_full)
+            or len(set(raw_full)) != len(raw_full)
+        ):
+            raise ValueError("RSWA rswa_full_layers must be a non-empty list of unique non-negative integers")
+        full_layers = tuple(sorted(raw_full))
+    else:
+        full_layers = ()
     if any(not _same_metadata(c["rswa_training"], metadata) for c in (config, text)):
         raise ValueError("RSWA manifest differs from config root/text metadata")
     targets = ([TARGET], [PBD_TARGET]) if has_pbd else ([TARGET],)
@@ -137,7 +152,7 @@ def discover(model):
     if any(c.get("quantization_config") is not None for c in (config, text)):
         raise ValueError("This RSWA integration supports BF16 weights only")
     if not has_pbd:
-        return Policy(window, metadata)
+        return Policy(window, metadata, full_layers=full_layers)
     pbd = _json_object(pbd_path)
     if (pbd.get("pbd_enabled") is not True or pbd.get("head_type") != "parallel_pbd"
             or type(pbd.get("pbd_num_slots")) is not int or pbd["pbd_num_slots"] != 5
@@ -145,9 +160,17 @@ def discover(model):
         raise ValueError("PBD requires an enabled parallel_pbd export with five slots and box position post")
     if "rswa_window" in pbd and (type(pbd["rswa_window"]) is not int or pbd["rswa_window"] != window):
         raise ValueError("PBD and RSWA manifest windows differ")
+    if "rswa_full_layers" in pbd:
+        pbd_fl = pbd["rswa_full_layers"]
+        if (
+            not isinstance(pbd_fl, list)
+            or any(type(x) is not int or x < 0 for x in pbd_fl)
+            or tuple(sorted(set(pbd_fl))) != full_layers
+        ):
+            raise ValueError("PBD and RSWA manifest rswa_full_layers differ")
     if not (directory / "box_head_state.pt").is_file():
         raise ValueError("PBD checkpoint is missing box_head_state.pt")
-    return Policy(window, metadata, box_position="post")
+    return Policy(window, metadata, box_position="post", full_layers=full_layers)
 
 
 def hf_override(policy, config):
@@ -172,6 +195,11 @@ def pbd_hf_override(policy, config):
     text_config = getattr(config, "text_config", None)
     if text_config is not None:
         text_config.rswa_window = policy.window
+    if getattr(policy, "full_layers", ()):
+        full_list = list(policy.full_layers)
+        config.rswa_full_layers = full_list
+        if text_config is not None:
+            text_config.rswa_full_layers = full_list
     return config
 
 
