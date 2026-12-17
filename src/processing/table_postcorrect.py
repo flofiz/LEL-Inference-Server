@@ -1326,6 +1326,91 @@ def _apply_census_semantics(tbl: _Node) -> bool:
     return changed
 
 
+def collapse_rowspan_continuations_in_table(tbl: _Node) -> bool:
+    """Compile `<td rowspan="0"></td>` continuation markers in `<tbody>`/`<tfoot>` back to `rowspan="N"`."""
+    changed = False
+    for sec_name in ("tbody", "tfoot"):
+        sec = tbl.find(sec_name, recursive=False)
+        if sec is None:
+            continue
+        trs = sec.find_all("tr", recursive=False)
+        if not trs:
+            continue
+        active_rs: Dict[int, int] = {}
+        col_owner: Dict[int, Tuple[_Node, int]] = {}
+        for tr in trs:
+            next_rs = {c: rem - 1 for c, rem in active_rs.items() if rem > 1}
+            col = 0
+            for cell in list(tr.find_all(["td", "th"], recursive=False)):
+                while col in active_rs:
+                    col += 1
+                try:
+                    cs = max(1, int(cell.get("colspan", 1)))
+                except (ValueError, TypeError):
+                    cs = 1
+                raw_rs = cell.get("rowspan")
+                is_cont = (
+                    str(raw_rs).strip() == "0"
+                    and not cell.get_text(strip=True)
+                    and cell.find("span") is None
+                )
+                if is_cont:
+                    owner_info = col_owner.get(col)
+                    if owner_info is not None and owner_info[1] == cs:
+                        owner = owner_info[0]
+                        try:
+                            cur_rs = max(1, int(owner.get("rowspan", 1)))
+                        except (ValueError, TypeError):
+                            cur_rs = 1
+                        owner.attrs["rowspan"] = str(cur_rs + 1)
+                        cell.decompose()
+                        changed = True
+                        col += cs
+                        continue
+                    cell.attrs.pop("rowspan", None)
+                    changed = True
+                    orig_rs = 1
+                else:
+                    try:
+                        orig_rs = max(1, int(raw_rs if raw_rs is not None else 1))
+                    except (ValueError, TypeError):
+                        orig_rs = 1
+
+                for dc in range(cs):
+                    col_owner[col + dc] = (cell, cs)
+                    if orig_rs > 1:
+                        next_rs[col + dc] = orig_rs - 1
+                col += cs
+            active_rs = next_rs
+    return changed
+
+
+def collapse_rowspan_continuations(raw_html: str) -> str:
+    """Compile Option 2 `<td rowspan="0"></td>` markers back into standard `rowspan="N"`."""
+    if not raw_html or "<table" not in raw_html or ('rowspan="0"' not in raw_html and "rowspan='0'" not in raw_html):
+        return raw_html
+    prefix_fence = ""
+    suffix_fence = ""
+    body = raw_html
+    m_open = _OPEN_FENCE_RE.match(body)
+    if m_open:
+        prefix_fence = m_open.group(1)
+        body = body[m_open.end():]
+    m_close = _CLOSE_FENCE_RE.search(body)
+    if m_close:
+        suffix_fence = m_close.group(1)
+        body = body[:m_close.start()]
+
+    root = _parse_dom(body)
+    changed = False
+    for tbl in root.find_all("table"):
+        if collapse_rowspan_continuations_in_table(tbl):
+            changed = True
+    if not changed:
+        return raw_html
+    return f"{prefix_fence}{root.to_html()}{suffix_fence}"
+
+
 def postcorrect_html_fragment(
     raw_html: str,
     *,
@@ -1368,6 +1453,8 @@ def postcorrect_html_fragment(
     }
 
     for tbl in tables:
+        if collapse_rowspan_continuations_in_table(tbl):
+            changed = True
         for tr in tbl.find_all("tr"):
             if _dedup_tr_coord_duplicates(tr):
                 changed = True

@@ -26,7 +26,7 @@ from processing.stream_metrics import ScoredLines, score_range, token_text_spans
 from processing.html_output import (
     HTML_CONTEXT_LENGTH, HTML_MAX_TOKENS, stream_html_fragments, unwrap_html_fragment,
 )
-from processing.table_postcorrect import postcorrect_html_fragment
+from processing.table_postcorrect import collapse_rowspan_continuations, postcorrect_html_fragment
 from processing.html_json import collect_html_as_json, stream_html_as_json
 from templates.tasks.HTML import HTML_PBD_PROMPT, HTML_PROMPT
 from templates.tasks.HTR import QWEN35_PBD_USER
@@ -689,6 +689,8 @@ class HTREngine:
                 text, stats = await asyncio.to_thread(postcorrect_html_fragment, text, crop_image=crop_img)
                 if stats.get("changed"):
                     extra["postCorrection"] = stats
+            elif "<table" in text and ('rowspan="0"' in text or "rowspan='0'" in text):
+                text = collapse_rowspan_continuations(text)
             return {
                 "html": unwrap_html_fragment(text),
                 **page,

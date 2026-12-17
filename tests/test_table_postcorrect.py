@@ -457,3 +457,103 @@ def test_trims_colliding_long_rowspan_using_expanded_tbody_width():
     first_cells = tb.find("tr").find_all("td")
     assert first_cells[0].get("rowspan") == "3"
     assert first_cells[1].get("rowspan") == "3"
+
+
+def test_collapses_option2_rowspan_continuations_in_postcorrect_engine_and_json(monkeypatch):
+    import asyncio
+    import json
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+    from processing.html_json import _collapse_rowspan_continuations_in_structure
+    from processing.table_postcorrect import _check_section_grid, _parse_dom, collapse_rowspan_continuations, postcorrect_html_fragment
+    from inference.engine import HTREngine
+    from templates.tasks.HTML import HTML_PBD_PROMPT
+
+    raw_opt2 = (
+        "```html\n"
+        "<table><thead><tr>"
+        '<th><span coord="40,80,95,100,0">Lieu</span></th>'
+        '<th><span coord="200,80,270,100,0">Nom</span></th>'
+        '<th><span coord="300,80,370,100,0">Prénom</span></th>'
+        "</tr></thead><tbody>"
+        '<tr><td><span coord="40,180,95,200,0">Minot</span></td>'
+        '<td><span coord="200,180,270,200,0">Dupont</span></td>'
+        '<td><span coord="300,180,370,200,0">Jean</span></td></tr>'
+        '<tr><td rowspan="0"></td>'
+        '<td><span coord="200,210,270,230,0">Dupont</span></td>'
+        '<td><span coord="300,210,370,230,0">Paul</span></td></tr>'
+        '<tr><td rowspan="0"></td>'
+        '<td><span coord="200,240,270,260,0">Dupont</span></td>'
+        '<td><span coord="300,240,370,260,0">Luc</span></td></tr>'
+        "</tbody></table>\n```"
+    )
+    collapsed = collapse_rowspan_continuations(raw_opt2)
+    assert collapsed.startswith("```html\n") and collapsed.endswith("\n```")
+    assert 'rowspan="0"' not in collapsed
+    dom = _parse_dom(collapsed)
+    tb = dom.find("tbody")
+    ok, w, _ = _check_section_grid(tb)
+    assert ok is True and w == 3
+    assert tb.find("tr").find("td").get("rowspan") == "3"
+
+    # postcorrect_html_fragment must also collapse rowspan="0" before grid checking
+    pc, st = postcorrect_html_fragment(raw_opt2)
+    assert st["changed"] is True and 'rowspan="0"' not in pc
+    assert _parse_dom(pc).find("tbody").find("tr").find("td").get("rowspan") == "3"
+
+    # Non-Option2 tables remain untouched
+    plain_html = '<table><tbody><tr><td rowspan="2"><span coord="1,2,3,4,0">A</span></td></tr><tr><td></td></tr></tbody></table>'
+    assert collapse_rowspan_continuations(plain_html) == plain_html
+
+    # engine.transcribe_html compiles Option 2 even when postcorrect=False (batch + stream)
+    monkeypatch.setitem(sys.modules, "processing.preprocessing", SimpleNamespace(
+        get_inputs=lambda *a, **k: [({"id": 0}, (1.0, 1.0), 0)]
+    ))
+    monkeypatch.setitem(sys.modules, "vllm.sampling_params", SimpleNamespace(
+        RequestOutputKind=SimpleNamespace(FINAL_ONLY="final", DELTA="delta"),
+        SamplingParams=lambda **kwargs: kwargs,
+    ))
+    monkeypatch.setitem(sys.modules, "vllm.utils", SimpleNamespace(random_uuid=lambda: "req-opt2"))
+
+    async def generate(inputs, params, request_id):
+        yield SimpleNamespace(outputs=[SimpleNamespace(text=raw_opt2, finish_reason="stop")])
+
+    async def read_image(request):
+        return b"img", {"imageWidth": 400, "imageHeight": 600, "model": "qwen"}
+
+    htr = HTREngine.__new__(HTREngine)
+    htr.enable_thinking = False
+    htr.image_settings = {"patch_size": 32, "max_patches": 3072}
+    htr.html_prompt = HTML_PBD_PROMPT
+    htr._read_image = read_image
+    htr.engine = SimpleNamespace(
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(max_model_len=32_768)),
+        get_tokenizer=lambda: None,
+        generate=generate,
+    )
+    resp = asyncio.run(htr.transcribe_html(None, stream=False, postcorrect=False))
+    body = json.loads(resp.body)
+    assert 'rowspan="0"' not in body["pages"][0]["html"]
+    assert 'rowspan="3"' in body["pages"][0]["html"]
+
+    stream_resp = asyncio.run(htr.transcribe_html(None, stream=True, postcorrect=False))
+    async def read_stream():
+        return [json.loads(chunk) async for chunk in stream_resp.body_iterator]
+    events = asyncio.run(read_stream())
+    replaces = [e for e in events if e.get("type") == "replace"]
+    assert len(replaces) == 1 and 'rowspan="3"' in replaces[0]["html"]
+
+    # Structure JSON collapse
+    children = [
+        {"tag": "table", "children": [
+            {"tag": "tbody", "children": [
+                {"tag": "tr", "children": [{"tag": "td", "children": ["Minot"]}, {"tag": "td", "children": ["Dupont"]}]},
+                {"tag": "tr", "children": [{"tag": "td", "attrs": {"rowspan": "0"}}, {"tag": "td", "children": ["Martin"]}]},
+            ]}
+        ]}
+    ]
+    _collapse_rowspan_continuations_in_structure(children)
+    trs = children[0]["children"][0]["children"]
+    assert trs[0]["children"][0]["attrs"]["rowspan"] == "2"
+    assert len(trs[1]["children"]) == 1

@@ -7,7 +7,7 @@ import logging
 import re
 from time import perf_counter
 
-from processing.table_postcorrect import postcorrect_html_fragment
+from processing.table_postcorrect import collapse_rowspan_continuations, postcorrect_html_fragment
 
 HTML_MAX_TOKENS = 16_384
 HTML_CONTEXT_LENGTH = 24_576
@@ -76,22 +76,21 @@ async def stream_html_fragments(
             started = perf_counter()
             first_html_s = None
             finish_reason = None
-            raw_chunks = [] if postcorrect else None
+            raw_chunks = []
             async with aclosing(iterator) as stream:
                 async for result in stream:
                     output, = result.outputs
                     if output.text:
                         if first_html_s is None:
                             first_html_s = perf_counter() - started
-                        if raw_chunks is not None:
-                            raw_chunks.append(output.text)
+                        raw_chunks.append(output.text)
                         await queue.put({"type": "delta", "pageIndex": page_index, "html": output.text})
                     if output.finish_reason is not None:
                         finish_reason = output.finish_reason
             if finish_reason is None:
                 raise RuntimeError("vLLM returned no final HTML status")
-            if raw_chunks is not None:
-                raw_full = "".join(raw_chunks)
+            raw_full = "".join(raw_chunks)
+            if postcorrect:
                 if "<table" in raw_full:
                     crop_img = crop_images[page_index] if crop_images and page_index < len(crop_images) else None
                     corrected, stats = await asyncio.to_thread(
@@ -104,6 +103,14 @@ async def stream_html_fragments(
                             "html": corrected,
                             "postCorrection": stats,
                         })
+            elif "<table" in raw_full and ('rowspan="0"' in raw_full or "rowspan='0'" in raw_full):
+                collapsed = collapse_rowspan_continuations(raw_full)
+                if collapsed != raw_full:
+                    await queue.put({
+                        "type": "replace",
+                        "pageIndex": page_index,
+                        "html": collapsed,
+                    })
             timing = _fragment_timing(result, first_html_s, perf_counter() - started)
             _log_fragment_timing(page_index, result, finish_reason, timing)
             done = {"type": "done", "pageIndex": page_index, "finishReason": finish_reason}

@@ -402,6 +402,83 @@ def reconstruct_html_fragment(page_structure: dict, shapes: list[dict]) -> str:
     return "".join(render_node(c) for c in page_structure.get("children", ()))
 
 
+def _collapse_rowspan_continuations_in_structure(children: list) -> None:
+    """Collapse `<td rowspan="0"></td>` continuation nodes in parsed table sections."""
+    def _walk(nodes: list) -> None:
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            tag = node.get("tag")
+            sub = node.get("children")
+            if not isinstance(sub, list):
+                continue
+            if tag == "table":
+                for sec in sub:
+                    if not isinstance(sec, dict) or sec.get("tag") not in ("tbody", "tfoot"):
+                        continue
+                    trs = [c for c in (sec.get("children") or ()) if isinstance(c, dict) and c.get("tag") == "tr"]
+                    if not trs:
+                        continue
+                    active_rs: dict[int, int] = {}
+                    col_owner: dict[int, tuple[dict, int]] = {}
+                    for tr in trs:
+                        tr_children = tr.get("children")
+                        if not isinstance(tr_children, list):
+                            continue
+                        next_rs = {c: rem - 1 for c, rem in active_rs.items() if rem > 1}
+                        kept_children = []
+                        col = 0
+                        for cell in tr_children:
+                            if not isinstance(cell, dict) or cell.get("tag") not in ("td", "th"):
+                                kept_children.append(cell)
+                                continue
+                            while col in active_rs:
+                                col += 1
+                            attrs = cell.get("attrs") or {}
+                            try:
+                                cs = max(1, int(attrs.get("colspan", 1)))
+                            except (ValueError, TypeError):
+                                cs = 1
+                            raw_rs = attrs.get("rowspan")
+                            cell_sub = cell.get("children") or ()
+                            has_content = bool(_concat_node_text(cell_sub).strip()) or any(
+                                isinstance(c, dict) for c in cell_sub
+                            )
+                            if str(raw_rs).strip() == "0" and not has_content:
+                                owner_info = col_owner.get(col)
+                                if owner_info is not None and owner_info[1] == cs:
+                                    owner = owner_info[0]
+                                    o_attrs = owner.setdefault("attrs", {})
+                                    try:
+                                        cur_rs = max(1, int(o_attrs.get("rowspan", 1)))
+                                    except (ValueError, TypeError):
+                                        cur_rs = 1
+                                    o_attrs["rowspan"] = str(cur_rs + 1)
+                                    col += cs
+                                    continue
+                                attrs.pop("rowspan", None)
+                                if not attrs and "attrs" in cell:
+                                    cell.pop("attrs", None)
+                                orig_rs = 1
+                            else:
+                                try:
+                                    orig_rs = max(1, int(raw_rs if raw_rs is not None else 1))
+                                except (ValueError, TypeError):
+                                    orig_rs = 1
+                            for dc in range(cs):
+                                col_owner[col + dc] = (cell, cs)
+                                if orig_rs > 1:
+                                    next_rs[col + dc] = orig_rs - 1
+                            kept_children.append(cell)
+                            col += cs
+                        tr["children"] = kept_children
+                        active_rs = next_rs
+            else:
+                _walk(sub)
+
+    _walk(children)
+
+
 async def _consume_crop_html(
     page_index: int,
     page: dict,
@@ -462,6 +539,7 @@ async def _consume_crop_html(
         logger.exception("HTML-to-JSON conversion failed for page %d", page_index)
         finish_reason = "error"
 
+    _collapse_rowspan_continuations_in_structure(parser.root_children)
     page_struct = {"pageIndex": page_index, **page, "children": parser.root_children}
     if finish_reason is not None:
         page_struct["finishReason"] = finish_reason
