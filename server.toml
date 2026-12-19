@@ -1,16 +1,16 @@
 [engine]
-model = "/home/fizainef/Weights/Qwen3.5-2B-17122026-sft-html-rswa2to1-w512-v3072-pbd-distill27b-10m-ase-tables-v6b"
-max_num_seqs = 160
+model = "/home/fizainef/Weights/Qwen3.5-4B-18122026-sft-html-full-v3072-pbd-distill27b-10m-ase-tables-v6"
+max_num_seqs = 96
 max_model_len = 24576
 max_num_batched_tokens = 16384
 dtype = "bfloat16"
 gpu_memory_utilization = 0.90
 enable_chunked_prefill = true
 limit_mm_per_prompt = { image = 1, video = 0 }
-require_rswa = true
-# Taille de la fenêtre RSWA (entier positif). Par défaut, utilise celle du manifeste du checkpoint.
+require_rswa = false
+# Taille de la fenêtre RSWA (entier positif). Par défaut, utilise celle du manifeste du checkpoint (désactivée pour Full Attention).
 # rswa_window = 512
-# Modèle 3K non-pruné Hybrid 2:1 + Option 2 (17/12/2026 v6b) : K=3 + max_num_seqs=160 (<44 GiB sur A40 ECC, 384p col_align 0.9964 / row_align 0.9837 / civil 716/720, ASE COMPLET 14/15 0.9982 F1, 10M414 grid 161/412) ; ou K=1 + max_num_seqs=256.
+# Modèle 4B 3K non-pruné Full Attention + Option 2 (19/12/2026 v6) : K=3 + max_num_seqs=96 (~27.7 GiB KV sur A40 48 GiB ECC, 384p CER 0.0548 / IoU 0.8210 / civil 719/720, ASE COMPLET 15/15 0.9995 F1, 10M414 loop 16.5% / grid 209/410).
 mtp_tokens = 3
 enable_thinking = false
 mm_encoder_attn_backend = "FLASH_ATTN"

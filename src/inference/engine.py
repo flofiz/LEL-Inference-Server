@@ -110,7 +110,7 @@ class HTREngine:
         self.rswa_policy = discover(kwargs["model"])
         self._rswa_window_override = rswa_window
         if rswa_window is not None:
-            if self.rswa_policy is None:
+            if self.rswa_policy is None or self.rswa_policy.window is None:
                 raise ValueError("rswa_window requires an RSWA checkpoint")
             native_window = self.rswa_policy.window
             self.rswa_policy = with_window(self.rswa_policy, rswa_window)
@@ -137,6 +137,8 @@ class HTREngine:
         self._prompt_cache = {}
         self._special_ids_cache = None
         if self.rswa_policy is not None:
+            if require_rswa and self.rswa_policy.window is None:
+                raise ValueError("HTR_REQUIRE_RSWA is set but the checkpoint uses full attention (allow_rswa=false)")
             if self.is_pbd:
                 # 2 threads minimize GIL contention in Qwen3VLProcessor across concurrent requests
                 # (8 threads slow 66 concurrent crops down ~6.8x due to GIL/lock thrashing).

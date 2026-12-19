@@ -65,21 +65,30 @@ class RSWAScheduler(Scheduler):
         rswa = [m for m in managers if isinstance(m, RSWAManager)]
         gdn = [m for m in managers if isinstance(m.kv_cache_spec, MambaSpec)]
         full = [m for m in managers if type(m) is FullAttentionManager and type(m.kv_cache_spec) is FullAttentionSpec]
-        expected_full_groups = len(full) > 0 if full_set else len(full) == 0
-        if (not rswa or not gdn or not expected_full_groups
-                or len(rswa) + len(gdn) + len(full) != len(managers)
-                or any(m.rswa_window != window for m in rswa)):
-            raise RuntimeError("RSWA scheduler did not allocate the expected RSWA/GDN groups")
-        _observe_first_eviction(rswa[0])
-        logger.info("RSWA scheduler ready: window=%d attention_groups=%d full_groups=%d gdn_groups=%d",
-                    window, len(rswa), len(full), len(gdn))
+        if window is None:
+            if rswa or not full or not gdn or len(full) + len(gdn) != len(managers):
+                raise RuntimeError("PBD full-attention scheduler did not allocate the expected Full/GDN groups")
+            logger.info("PBD full-attention scheduler ready: full_groups=%d gdn_groups=%d", len(full), len(gdn))
+        else:
+            expected_full_groups = len(full) > 0 if full_set else len(full) == 0
+            if (not rswa or not gdn or not expected_full_groups
+                    or len(rswa) + len(gdn) + len(full) != len(managers)
+                    or any(m.rswa_window != window for m in rswa)):
+                raise RuntimeError("RSWA scheduler did not allocate the expected RSWA/GDN groups")
+            _observe_first_eviction(rswa[0])
+            logger.info("RSWA scheduler ready: window=%d attention_groups=%d full_groups=%d gdn_groups=%d",
+                        window, len(rswa), len(full), len(gdn))
 
 
 def _guard_forward(forward, window, role=None, *, is_pbd=False):
     @wraps(forward)
     def guarded(layer, query, key, value, kv_cache, attn_metadata, *args, **kwargs):
         nonlocal role
-        if (attn_metadata is None or attn_metadata.rswa_window != window
+        if window is None:
+            if (attn_metadata is None or attn_metadata.rswa_window is not None
+                    or attn_metadata.causal is not True):
+                raise RuntimeError("Missing or incompatible full-attention causal metadata during Triton forward")
+        elif (attn_metadata is None or attn_metadata.rswa_window != window
                 or attn_metadata.rswa_prefix_lens is None
                 or attn_metadata.rswa_prefix_lens.shape != attn_metadata.seq_lens.shape
                 or attn_metadata.causal is not True
@@ -161,15 +170,18 @@ class RSWAWorkerExtension:
             if not layers or (role == "draft" and len(layers) != 1):
                 raise RuntimeError(f"Unexpected RSWA attention layer count in {role}")
             rswa_layers = []
+            full_layers_checked = []
             for layer in layers:
                 spec = layer.get_kv_cache_spec(config)
                 idx = _layer_index(getattr(layer, "layer_name", "")) if role == "target" else None
-                if role == "target" and idx is not None and idx in full_set:
+                if window is None or (role == "target" and idx is not None and idx in full_set):
                     if (type(layer) is not Attention or type(spec) is not FullAttentionSpec
                             or not isinstance(layer.impl, TritonAttentionImpl)
                             or layer.kv_cache.numel() == 0 or layer.kv_cache.dtype != torch.bfloat16):
-                        raise RuntimeError(f"Hybrid RSWA full layer {idx} is not backed by BF16 Triton FullAttention cache")
-                    verified_full.add(idx)
+                        raise RuntimeError(f"Hybrid/Full attention layer {idx} is not backed by BF16 Triton FullAttention cache")
+                    if role == "target" and idx is not None:
+                        verified_full.add(idx)
+                    full_layers_checked.append(layer)
                     continue
                 if (not isinstance(layer, RSWAAttention)
                         or not isinstance(spec, RSWASpec) or spec.rswa_window != window
@@ -177,15 +189,15 @@ class RSWAWorkerExtension:
                         or layer.kv_cache.numel() == 0 or layer.kv_cache.dtype != torch.bfloat16):
                     raise RuntimeError(f"RSWA {role} attention is not backed by a BF16 Triton RSWA cache")
                 rswa_layers.append(layer)
-            if not rswa_layers:
+            if window is not None and not rswa_layers:
                 raise RuntimeError(f"Expected at least one RSWA layer in {role}")
-            checked[role] = rswa_layers
-        if verified_full != full_set:
+            checked[role] = rswa_layers if window is not None else full_layers_checked
+        if window is not None and verified_full != full_set:
             raise RuntimeError(f"Hybrid RSWA full layers mismatch: verified={sorted(verified_full)} expected={sorted(full_set)}")
 
         gdn = [m for m in target.language_model.modules()
                if isinstance(m, QwenGatedDeltaNetAttention)]
-        if mtp_tokens > 1 and self.model_runner.speculator.supports_decode_metadata_update:
+        if window is not None and mtp_tokens > 1 and self.model_runner.speculator.supports_decode_metadata_update:
             raise RuntimeError("RSWA multi-step MTP requires fresh attention metadata per draft step")
         if not gdn or any(
             not isinstance(spec := layer.get_kv_cache_spec(config), MambaSpec)
@@ -199,9 +211,11 @@ class RSWAWorkerExtension:
                 layer.impl.forward = _guard_forward(
                     layer.impl.forward, window, role if index == 0 else None, is_pbd=is_pbd,
                 )
-        return {"rank": self.rank, "window": window, "target": len(checked["target"]),
+        return {"rank": self.rank, "window": window,
+                "target": len(checked["target"]) if window is not None else 0,
                 "target_full": len(verified_full), "full_layers": sorted(verified_full),
-                "draft": len(checked.get("draft", ())), "gdn": len(gdn), "runtime_enforced": True,
+                "draft": len(checked.get("draft", ())) if window is not None else 0,
+                "gdn": len(gdn), "runtime_enforced": True,
                 "mtp_tokens": mtp_tokens,
                  "pbd": is_pbd,
                  "vision_backend": vision_backend, "vision_cuda_graph": vision_graph,

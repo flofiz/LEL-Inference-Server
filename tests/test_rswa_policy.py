@@ -93,7 +93,7 @@ def test_invalid_export_is_rejected(rswa_policy, export, invalid):
         config["quantization_config"] = {"quant_method": "compressed-tensors"}
     write_export(*export)
     if invalid == "missing-manifest":
-        (directory / "rswa_training.json").unlink()
+        (directory / "rswa_training.json").unlink(missing_ok=True)
     with pytest.raises(ValueError, match="RSWA"):
         rswa_policy.discover(directory)
 
@@ -522,3 +522,71 @@ def test_hybrid_rswa_full_layers_manifest_and_fail_closed(rswa_policy, export):
     (directory / "pbd_config.json").write_text(json.dumps({**pbd, "rswa_full_layers": [11]}), encoding="utf-8")
     with pytest.raises(ValueError, match="rswa_full_layers differ"):
         rswa_policy.discover(directory)
+
+
+def test_full_attention_pbd_discovery_and_validation(rswa_policy, export):
+    directory, config, _ = export
+    del config["rswa_training"]
+    del config["text_config"]["rswa_training"]
+    (directory / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (directory / "rswa_training.json").unlink(missing_ok=True)
+    pbd = {
+        "pbd_enabled": True,
+        "head_type": "parallel_pbd",
+        "pbd_num_slots": 5,
+        "pbd_box_position": "post",
+        "allow_rswa": False,
+        "rswa_window": 512,
+    }
+    (directory / "pbd_config.json").write_text(json.dumps(pbd), encoding="utf-8")
+    (directory / "box_head_state.pt").touch()
+
+    policy = rswa_policy.discover(directory)
+    assert policy.is_pbd and policy.window is None and policy.full_layers == ()
+    opts = rswa_policy.engine_options(policy, {}, mtp_tokens=3)
+    assert opts["speculative_config"]["num_speculative_tokens"] == 3
+    assert "hf_overrides" not in opts
+
+    # Fake full-attention config assertion must pass with window=None and is_pbd=True.
+    fake_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architectures=[rswa_policy.PBD_TARGET],
+            dtype="torch.bfloat16",
+            quantization=None,
+            hf_config=SimpleNamespace(pbd_enabled=True, pbd_box_position="post", pbd_force_close_tag=True),
+            hf_text_config=SimpleNamespace(mtp_num_hidden_layers=1),
+            multimodal_config=SimpleNamespace(
+                mm_encoder_attn_backend="FLASH_ATTN",
+                mm_processor_cache_gb=0,
+                get_limit_per_prompt=lambda m: 1 if m == "image" else 0,
+            ),
+            enforce_eager=False,
+        ),
+        speculative_config=SimpleNamespace(
+            method="mtp",
+            num_speculative_tokens=3,
+            parallel_drafting=False,
+            use_multi_module_mtp=lambda: False,
+            uses_dynamic_speculative_decoding=lambda: False,
+            enable_adaptive_verification=False,
+            attention_backend=rswa_policy.BACKEND,
+            draft_model_config=SimpleNamespace(
+                architectures=[rswa_policy.PBD_DRAFT],
+                dtype="torch.bfloat16",
+                quantization=None,
+                hf_config=SimpleNamespace(pbd_enabled=True, pbd_box_position="post", pbd_force_close_tag=True),
+            ),
+        ),
+        attention_config=SimpleNamespace(backend=rswa_policy.BACKEND),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1,
+            prefill_context_parallel_size=1, decode_context_parallel_size=1,
+            distributed_executor_backend="mp",
+        ),
+        scheduler_config=SimpleNamespace(async_scheduling=False),
+        cache_config=SimpleNamespace(enable_prefix_caching=False, cache_dtype="auto", mamba_ssm_cache_dtype="float32"),
+        compilation_config=SimpleNamespace(
+            cudagraph_mm_encoder=False, mode="NONE", cudagraph_mode="FULL_DECODE_ONLY", compile_mm_encoder=False,
+        ),
+    )
+    rswa_policy.assert_config(fake_cfg, None, is_pbd=True)

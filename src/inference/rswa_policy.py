@@ -22,7 +22,7 @@ REQUIRED_METADATA = {
 
 @dataclass(frozen=True)
 class Policy:
-    window: int
+    window: int | None
     metadata: dict
     box_position: str | None = None
     full_layers: tuple[int, ...] = ()
@@ -113,6 +113,25 @@ def discover(model):
     if (not has_manifest and not has_pbd and "rswa_training" not in config
             and "rswa_training" not in text and config.get("architectures") != [PBD_TARGET]):
         return None
+    if has_pbd and not has_manifest and "rswa_training" not in config and "rswa_training" not in text:
+        pbd = _json_object(pbd_path)
+        if pbd.get("allow_rswa") is False:
+            targets = ([TARGET], [PBD_TARGET])
+            if config.get("model_type") != "qwen3_5" or config.get("architectures") not in targets:
+                raise ValueError("RSWA requires native dense multimodal Qwen3.5")
+            if type(text.get("mtp_num_hidden_layers")) is not int or text["mtp_num_hidden_layers"] != 1:
+                raise ValueError("RSWA requires exactly one native MTP layer")
+            if any(c.get("quantization_config") is not None for c in (config, text)):
+                raise ValueError("This RSWA integration supports BF16 weights only")
+            if (pbd.get("pbd_enabled") is not True or pbd.get("head_type") != "parallel_pbd"
+                    or type(pbd.get("pbd_num_slots")) is not int or pbd["pbd_num_slots"] != 5
+                    or pbd.get("pbd_box_position") != "post"):
+                raise ValueError("PBD requires an enabled parallel_pbd export with five slots and box position post")
+            if pbd.get("rswa_full_layers"):
+                raise ValueError("Full-attention PBD cannot declare rswa_full_layers")
+            if not (directory / "box_head_state.pt").is_file():
+                raise ValueError("PBD checkpoint is missing box_head_state.pt")
+            return Policy(None, {"allow_rswa": False}, box_position="post", full_layers=())
     if not manifest_path.is_file() or "rswa_training" not in config or "rswa_training" not in text:
         raise ValueError("Incomplete RSWA export: require manifest and root/text metadata")
 
@@ -191,10 +210,13 @@ def hf_override(policy, config):
 def pbd_hf_override(policy, config):
     if getattr(config, "model_type", None) == "dummy_qwen3_5" and getattr(config, "architectures", None) == [""]:
         return config
-    config.rswa_window = policy.window
-    text_config = getattr(config, "text_config", None)
-    if text_config is not None:
-        text_config.rswa_window = policy.window
+    if policy.window is not None:
+        config.rswa_window = policy.window
+        text_config = getattr(config, "text_config", None)
+        if text_config is not None:
+            text_config.rswa_window = policy.window
+    else:
+        text_config = getattr(config, "text_config", None)
     if getattr(policy, "full_layers", ()):
         full_list = list(policy.full_layers)
         config.rswa_full_layers = full_list
@@ -310,7 +332,10 @@ def assert_config(config, window, *, is_pbd=False):
     model = config.model_config
     spec = config.speculative_config
     target_arch, draft_arch = architectures(is_pbd)
-    if (type(window) is not int or window < 1
+    if window is None:
+        if not is_pbd or model.architectures != [target_arch] or getattr(model, "rswa_window", None) is not None:
+            raise RuntimeError("RSWA target architecture/window mismatch")
+    elif (type(window) is not int or window < 1
             or model.architectures != [target_arch] or model.rswa_window != window):
         raise RuntimeError("RSWA target architecture/window mismatch")
     models = [model]
@@ -321,7 +346,10 @@ def assert_config(config, window, *, is_pbd=False):
                 or spec.uses_dynamic_speculative_decoding() or spec.enable_adaptive_verification):
             raise RuntimeError("RSWA requires fixed native sequential MTP with 1 to 3 tokens")
         draft = spec.draft_model_config
-        if draft.architectures != [draft_arch] or draft.rswa_window != window:
+        if window is None:
+            if draft.architectures != [draft_arch] or getattr(draft, "rswa_window", None) is not None:
+                raise RuntimeError("RSWA draft architecture/window mismatch")
+        elif draft.architectures != [draft_arch] or draft.rswa_window != window:
             raise RuntimeError("RSWA draft architecture/window mismatch")
         if model.hf_text_config.mtp_num_hidden_layers != 1:
             raise RuntimeError("RSWA requires exactly one native MTP layer")
